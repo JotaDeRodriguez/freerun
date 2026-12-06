@@ -241,6 +241,55 @@ export class World {
     ground.position.set(gcx, 0, gcz);
     ground.receiveShadow = true;
     scene.add(ground);
+    if (this.city && this.city.ground) scene.add(this._groundMap(this.city.ground, renderer));
+  }
+
+  // Street/sidewalk/park/water map from build-city (RLE class raster, one
+  // pixel per cell) laid just above the asphalt; class 0 is transparent.
+  _groundMap(g, renderer) {
+    const bin = atob(g.rle);
+    const cls = new Uint8Array(g.w * g.d);
+    for (let p = 0, c = 0; p < bin.length;) {
+      const k = bin.charCodeAt(p++);
+      let run = 0, sh = 0, v;
+      do { v = bin.charCodeAt(p++); run |= (v & 127) << sh; sh += 7; } while (v & 128);
+      cls.fill(k, c, c + run);
+      c += run;
+    }
+    const pal = g.palette.map(s => (s ? { r: parseInt(s.slice(1, 3), 16) / 255, g: parseInt(s.slice(3, 5), 16) / 255, b: parseInt(s.slice(5, 7), 16) / 255 } : null)); // sRGB bytes
+    const cv = document.createElement('canvas');
+    cv.width = g.w; cv.height = g.d;
+    const ctx = cv.getContext('2d');
+    const img = ctx.createImageData(g.w, g.d), px = img.data;
+    let seed = 1;
+    for (let c = 0; c < cls.length; c++) {
+      const col = pal[cls[c]];
+      if (!col) continue;
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      const n = 0.93 + 0.14 * (seed / 0x7fffffff); // speckle so big areas aren't flat
+      px[c * 4] = Math.min(255, col.r * 255 * n); px[c * 4 + 1] = Math.min(255, col.g * 255 * n);
+      px[c * 4 + 2] = Math.min(255, col.b * 255 * n); px[c * 4 + 3] = 255;
+    }
+    ctx.putImageData(img, 0, 0);
+    let src = cv;
+    const max = renderer.capabilities.maxTextureSize;
+    if (g.w > max || g.d > max) { // shrink to fit the GPU
+      const s = max / Math.max(g.w, g.d);
+      src = document.createElement('canvas');
+      src.width = Math.floor(g.w * s); src.height = Math.floor(g.d * s);
+      src.getContext('2d').drawImage(cv, 0, 0, src.width, src.height);
+    }
+    const tex = new THREE.CanvasTexture(src);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+    const W = g.w * g.res, D = g.d * g.res;
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(W, D),
+      new THREE.MeshStandardMaterial({ map: tex, roughness: 0.95, transparent: true, alphaTest: 0.5, depthWrite: false,
+        polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }));
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.position.set(g.x0 + W / 2, 0.02, g.z0 + D / 2);
+    mesh.receiveShadow = true;
+    return mesh;
   }
 
   // All boxes in one indexed buffer: 5 faces each (bottoms on the ground are

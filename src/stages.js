@@ -3,18 +3,36 @@
 //   fog [near, far], far (camera), roofSpawn (offer the "spawn on a roof" option),
 //   and either city (OSM box data for World) or build(world) (adds boxes itself).
 
+// Real cities: box data from tools/build-*.mjs (see tools/lib/citybuild.mjs).
+const realCity = (file, fog = [350, 2800], far = 6000) => async () => {
+  const city = await (await fetch(import.meta.env.BASE_URL + file)).json();
+  return { name: city.name, attribution: city.attribution, city, places: city.places, fog, far, roofSpawn: true };
+};
+
 export const STAGES = [
   {
     id: 'midtown',
     name: 'Midtown Manhattan',
-    desc: 'Real buildings from OpenStreetMap at 1:1 scale',
-    async load() {
-      const city = await (await fetch(import.meta.env.BASE_URL + 'nyc-midtown.json')).json();
-      return {
-        name: city.name, attribution: city.attribution, city, places: city.places,
-        fog: [350, 2800], far: 6000, roofSpawn: true,
-      };
-    },
+    desc: 'NYC footprints, 3D model and 2017 LiDAR over OpenStreetMap, 1:1',
+    load: realCity('nyc-midtown.json'),
+  },
+  {
+    id: 'shinjuku',
+    name: 'Shinjuku, Tokyo',
+    desc: 'Project PLATEAU 3D city model: Nishi-Shinjuku towers to Shinjuku Gyoen',
+    load: realCity('tokyo-shinjuku.json', [350, 2600], 5000),
+  },
+  {
+    id: 'berlin',
+    name: 'Berlin Mitte',
+    desc: 'Official LoD2 model: Alexanderplatz, Fernsehturm, Unter den Linden, Potsdamer Platz',
+    load: realCity('berlin-mitte.json', [350, 2600], 5000),
+  },
+  {
+    id: 'rotterdam',
+    name: 'Rotterdam Centrum',
+    desc: '3DBAG LoD2.2: Wilhelminapier towers, Markthal, cube houses, Centraal',
+    load: realCity('rotterdam-centrum.json', [350, 2600], 5000),
   },
   {
     id: 'training',

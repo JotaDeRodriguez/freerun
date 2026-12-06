@@ -12,6 +12,7 @@
     "three": "^0.187.0"
   },
   "devDependencies": {
+    "laz-perf": "^0.0.7",
     "vite": "^8.4.1"
   }
 }

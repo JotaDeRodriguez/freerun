@@ -20,6 +20,14 @@
 // same lift/drag model with the canopy's own attitude (heading + trim pitch).
 // Toggles: stick left/right yaws and banks it, stick back pulls the brakes (flare).
 //
+// Ground: the feet drive toward the stick's run velocity at groundAccel /
+// groundDecel (so a landing carries its speed into the run and brakes from
+// there). The knees flex: hips↔feet is a capped spring-damper in compression,
+// which is what absorbs a landing. In free flight the legs stay in line with
+// the body, ready to land (on a rope they follow the stick for pumping). A
+// touchdown faster than hardLanding is a roll when moving (speed kept; the roll
+// itself is drawn by the view) or a heavy landing when still (a held squat).
+//
 // Crashes: hitting something at ≥ crashBody (feet: crashFeet), or sliding along
 // a floor faster than crashSlideBody (feet: crashSlideFeet). A crash makes the
 // body curl into a ball (hip + shoulder muscles tuck, knees bend so the leg is
@@ -48,6 +56,7 @@ const TORSO = [S, C, B, H];
 const UP = new THREE.Vector3(0, 1, 0);
 const DEG = Math.PI / 180;
 const clampLen = (v, m) => { const l = v.length(); if (l > m) v.multiplyScalar(m / l); return v; };
+const lerp = (a, b, t) => a + (b - a) * t;
 const smoothstep = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 
 export const DEFAULTS = {
@@ -88,6 +97,18 @@ export const DEFAULTS = {
   runSpeed: 7,
   sprintSpeed: 10,      // m/s (36 km/h, a fast human sprinter)
   jumpSpeed: 10.1,      // m/s (~5.2 m jump; height = v²/2g)
+  groundAccel: 16,      // m/s² the legs can speed you up (0 → run in ~0.45 s)
+  groundDecel: 26,      // m/s² braking / turning (also bleeds off speed carried in from a swing)
+  hardLanding: 13,      // m/s fall speed (~8.6 m drop): moving → roll, still → heavy landing
+  rollTime: 0.7,        // s, landing roll (keeps your speed)
+  landStun: 0.4,        // s of heavy landing at hardLanding (more for harder hits)
+  // legs: the knees flex. Hips↔feet is a muscle spring-damper in compression
+  // (an internal force, equal and opposite), rigid at full extension and at the
+  // deepest squat. That's what soaks up a landing instead of a rigid-rod bounce.
+  legStiffness: 22000,  // N/m
+  legDamping: 2400,     // N·s/m (≈ critically damped under the upper body)
+  legMaxForce: 20000,   // N (≈ 30 g on the upper body, superhuman: a 15 m drop fits in the squat)
+  legMinFrac: 0.5,      // deepest squat as a share of the leg length
   uprightStiffness: 1500, uprightDamping: 150,
   legUprightStiffness: 5000, legUprightDamping: 1200,
 
@@ -134,8 +155,10 @@ export class Body {
     this.m = new Float64Array(N);
     this.w = new Float64Array(N);
     this.radius = [0.22, 0.12, 0.12, 0.17, 0.1, 0.08];
-    // share of the body's frontal area (drag) per part: S C B H F A
-    this.dragShare = [0.24, 0.09, 0.09, 0.26, 0.2, 0.12];
+    // share of the body's frontal area (drag) per part: S C B H F A. Placed so the
+    // centre of pressure of the upright body sits at its centre of mass (as on a
+    // real person), else plain forward flight tips the body over.
+    this.dragShare = [0.32, 0.09, 0.09, 0.26, 0.12, 0.12];
     this.cons = [];
     this.contacts = Array.from({ length: N }, () => ({ active: false, n: V(), depth: 0 }));
     this.ropes = [null, null];
@@ -157,6 +180,17 @@ export class Body {
     this.muscleWork = 0;
     this.hipPower = 0;
     this.armPower = 0;
+    // ground locomotion: the velocity the feet are driving toward (ramped by
+    // groundAccel / groundDecel), and landing events for the animation
+    this.runVel = V();
+    this.lands = 0;         // touchdowns so far (after ≥ 0.15 s in the air)
+    this.landImpact = 0;    // fall speed of the last touchdown (m/s)
+    this.landSpeed = 0;     // horizontal speed at the last touchdown
+    this.rolls = 0;         // landing rolls so far
+    this.rollT = 0;         // s left in the current roll
+    this.rollDir = new THREE.Vector3(0, 0, -1);
+    this.stunT = 0;         // s left of a heavy landing (legs absorbing, can't run)
+    this.catchT = 0;        // s left of just-landed (wider balance limits)
 
     // scratch
     this._com = V(); this._vcom = V(); this._Iinv = new THREE.Matrix3(); this._omegaT = V();
@@ -215,6 +249,8 @@ export class Body {
     this.coyote = 0.1;
     this.airTime = 0;
     this.wing = false; this.chute = false; this.curl = false; this.crash = -1;
+    this.runVel.set(0, 0, 0);
+    this.rollT = 0; this.stunT = 0; this.catchT = 0;
   }
 
   attachRope(hand, anchor) {
@@ -315,6 +351,9 @@ export class Body {
   _substep(h) {
     const p = this.p, x = this.x, v = this.v, f = this.f;
     for (let i = 0; i < N; i++) f[i].set(0, 0, 0);
+    if (this.rollT > 0) this.rollT = Math.max(0, this.rollT - h);
+    if (this.stunT > 0) this.stunT = Math.max(0, this.stunT - h);
+    if (this.catchT > 0) this.catchT = Math.max(0, this.catchT - h);
 
     this._torsoState();
 
@@ -329,9 +368,14 @@ export class Body {
     // and the ground only gets to push back through normal contact + friction.
     let stand = 0;
     if (this.groundContact) {
-      const legUp = (x[H].y - x[F].y) / p.legLen;
-      const tiltF = smoothstep(Math.cos(55 * DEG), Math.cos(30 * DEG), -down.y) *
-        smoothstep(Math.cos(50 * DEG), Math.cos(25 * DEG), legUp);
+      // hips over the feet? (by horizontal offset against the full leg, so a squat still counts as upright)
+      const off = Math.hypot(x[H].x - x[F].x, x[H].z - x[F].z) / p.legLen;
+      const legUp = x[H].y > x[F].y ? Math.sqrt(Math.max(0, 1 - off * off)) : -1;
+      // just landed: the feet can catch a leaning body (the ground pushes back
+      // through them while they're planted), so the limits are wider for a moment
+      const c = smoothstep(0, 0.15, this.catchT);
+      const tiltF = smoothstep(Math.cos((55 + 25 * c) * DEG), Math.cos((30 + 20 * c) * DEG), -down.y) *
+        smoothstep(Math.cos((50 + 20 * c) * DEG), Math.cos((25 + 20 * c) * DEG), legUp);
       const vc = this._tmp.set(0, 0, 0);
       for (let i = 0; i < N; i++) vc.addScaledVector(v[i], this.m[i]);
       const hs = Math.hypot(vc.x, vc.z) / this.totalMass;
@@ -344,13 +388,14 @@ export class Body {
       if (hs < 1.5 && ropeF > 0.5) this.recover = Math.min(1, this.recover + h / 0.8);
       else this.recover = Math.max(0, this.recover - h / 0.15);
       stand = Math.max(tiltF * speedF, this.recover) * ropeF;
-      if (this.curl) stand = 0; // no standing up mid-roll
+      if (this.rollT > 0) stand = Math.max(stand, ropeF); // landing roll: the feet keep carrying you
+      if (this.curl) stand = 0; // no standing up mid-tumble
     } else if (this.airTime > 0.1) { // a stride's flight phase or a 1 cm drop doesn't count
       this.recover = Math.max(0, this.recover - h / 0.15);
     }
     this.standFactor = stand;
 
-    // ---- hip muscle target: legs follow the stick (unless standing), relative to the torso
+    // ---- hip muscle target, relative to the torso: on a rope the legs follow the stick
     const target = this._target.copy(down);
     const mv = this.ctrl.move;
     let lying = false;
@@ -362,6 +407,18 @@ export class Body {
       target.multiplyScalar(Math.cos(th)).addScaledVector(fwd, Math.sin(th));
     } else if (lying) { // lying still with the feet up: drop them to the floor to get up
       target.set(0, -1, 0);
+    } else if (stand < 0.5 && !this.wing && !this.chute && !this.anyRope) {
+      // free flight (a jump, a drop, a released rope): body held straight, legs
+      // under it ready to land (the stick tips them up to 10°). Swinging them
+      // with the stick here, as on a rope, only jackknifes the body (internal
+      // torque) so it lands on its face.
+      const sf = mv.dot(fwd), sr = mv.dot(right);
+      const aF = 10 * sf * DEG, aR = 8 * sr * DEG;
+      const th = Math.hypot(aF, aR);
+      if (th > 1e-4) {
+        const s = Math.sin(th) / th;
+        target.multiplyScalar(Math.cos(th)).addScaledVector(fwd, s * aF).addScaledVector(right, s * aR);
+      }
     } else if (stand < 0.5 && !this.wing && mv.lengthSq() > 1e-4) { // in the suit the legs stay straight
       const sf = mv.dot(fwd), sr = mv.dot(right);
       const aF = sf >= 0 ? sf * p.hipFlex * DEG : sf * p.hipExt * DEG;
@@ -376,8 +433,9 @@ export class Body {
     }
     this._hipMotor(target, h);
     this._shoulderMotor(down, fwd, stand, h);
+    this._legSpring(h, stand);
 
-    if (stand > 0) this._groundBalance(down, fwd, stand);
+    if (stand > 0) this._groundBalance(down, fwd, stand, Math.max(smoothstep(0, 0.15, this.catchT), this.rollT > 0 ? 1 : 0));
 
     // ---- air drag on each part (quadratic in that part's own speed); the
     // wingsuit model includes the body's own drag
@@ -390,10 +448,11 @@ export class Body {
     // ---- jump: ground impulse through the feet
     if (this.jumpRequest) {
       this.jumpRequest = false;
-      if (this.coyote > 0) {
+      if (this.coyote > 0 && this.stunT <= 0) { // a heavy landing has to be absorbed first
         for (let i = 0; i < N; i++) v[i].y = Math.max(v[i].y, 0) + p.jumpSpeed;
         this.coyote = 0;
         this.groundContact = false;
+        this.rollT = 0; // jumping out of a roll
       }
     }
 
@@ -549,7 +608,9 @@ export class Body {
 
   // Standing balance. Only runs while the feet are on a surface: this is the
   // ground pushing back through the feet, so it's an external torque.
-  _groundBalance(down, fwd, k = 1) {
+  // `landing` (0..1): just landed / rolling — the planted feet brace harder so
+  // a hard touchdown doesn't fold the body forward over them.
+  _groundBalance(down, fwd, k = 1, landing = 0) {
     const p = this.p, x = this.x, v = this.v;
     // torso upright (+ yaw toward run direction)
     const up = this._tmp.copy(down).negate();
@@ -569,9 +630,9 @@ export class Body {
     // rate-limited righting: pursue a capped angular velocity instead of a raw spring,
     // so getting up from a heap is a smooth rise rather than a launch
     const tau = this._tau.copy(ax).multiplyScalar(p.uprightDamping > 0 ? p.uprightStiffness / p.uprightDamping : 0);
-    clampLen(tau, 2.5);
+    clampLen(tau, 2.5 + 2 * landing);
     tau.sub(this._omegaT).multiplyScalar(p.uprightDamping * k);
-    const tm = tau.length(), tmax = 900 * k;
+    const tm = tau.length(), tmax = 900 * k * (1 + 2 * landing);
     if (tm > tmax) tau.multiplyScalar(tmax / tm);
     this._applyTorsoTorque(tau);
 
@@ -592,6 +653,36 @@ export class Body {
     const fH = this._tmp.crossVectors(tl, l).divideScalar(ll);
     this.f[H].add(fH);
     this.f[F].sub(fH);
+  }
+
+  // Knees: pushes the hips away from the feet when the leg is shorter than it
+  // wants to be (spring-damper, capped at legMaxForce, never pulls). Internal:
+  // +F on the hips, −F on the feet. After a heavy landing it holds a squat.
+  // Standing on a floor the push goes straight up through the planted foot
+  // rather than along a slanted hip→foot line: a planted foot steers its ground
+  // reaction (the same ground torque _groundBalance stands for), so a hard
+  // landing on a slightly tilted leg doesn't fire the hips sideways.
+  _legSpring(h, stand) {
+    if (this.curl) return; // curled: the knees are held bent (rigid constraint)
+    const p = this.p, x = this.x, v = this.v, c = this.legCon;
+    const d = this._l.subVectors(x[H], x[F]);
+    const len = d.length();
+    if (len < 1e-6) return;
+    d.divideScalar(len);
+    let rest = c[2];
+    if (this.stunT > 0) rest = lerp(rest, rest * p.legMinFrac + 0.12, smoothstep(0, 0.2, this.stunT));
+    const comp = rest - len;
+    if (comp <= 0) return;
+    const vrel = this._tmp.subVectors(v[H], v[F]).dot(d); // > 0 extending
+    // the spring part is capped (~4 g), so a deep squat stands back up at a
+    // controlled ~1 m/s instead of springing the feet off the floor; the
+    // damping part (soaking up an impact) goes up to legMaxForce
+    const spring = Math.min(p.legStiffness * comp, 4 * this.totalMass * p.gravity);
+    const force = Math.min(p.legMaxForce, Math.max(0, spring - p.legDamping * vrel));
+    if (this.groundContact && stand > 0 && d.y > 0) d.lerp(UP, stand).normalize();
+    this.f[H].addScaledVector(d, force);
+    this.f[F].addScaledVector(d, -force);
+    if (vrel > 0) this.muscleWork += force * vrel * h;
   }
 
   // Climb (shorten) is limited by arm power; paying out is free (dissipative).
@@ -623,10 +714,16 @@ export class Body {
 
   _solveDistances() {
     const x = this.x, w = this.w, d = this._tmp;
-    for (const [a, b, rest] of this.cons) {
+    const softLeg = !this.curl, minLeg = this.legCon[2] * this.p.legMinFrac;
+    for (const con of this.cons) {
+      const [a, b] = con;
+      let rest = con[2];
       d.subVectors(x[b], x[a]);
       const len = d.length();
       if (len < 1e-9) continue;
+      if (con === this.legCon && softLeg) { // knees: free between the deepest squat and straight
+        if (len > rest) { /* straight: rigid */ } else if (len < minLeg) rest = minLeg; else continue;
+      }
       const corr = (len - rest) / (len * (w[a] + w[b]));
       x[a].addScaledVector(d, corr * w[a]);
       x[b].addScaledVector(d, -corr * w[b]);
@@ -887,13 +984,67 @@ export class Body {
     }
   }
 
+  // Horizontal COM velocity → out.
+  _comVelH(out) {
+    out.set(0, 0, 0);
+    for (let i = 0; i < N; i++) out.addScaledVector(this.v[i], this.m[i]);
+    return out.divideScalar(this.totalMass).setY(0);
+  }
+
+  // Touchdown after a real flight. A hard one (≥ hardLanding) becomes a roll
+  // when you're moving (keeps the speed) or a heavy landing when you're not
+  // (the legs soak it up: no running or jumping for a moment).
+  _touchdown(impact) {
+    const p = this.p, vh = this._comVelH(this._cv);
+    this.lands++;
+    this.landImpact = impact;
+    this.catchT = 0.5;
+    this.landSpeed = vh.length();
+    if (this.curl || impact < p.hardLanding) return;
+    const mv = this.ctrl.move;
+    if (this.landSpeed > 3 || mv.lengthSq() > 0.09) {
+      this.rollT = p.rollTime;
+      this.rolls++;
+      if (this.landSpeed > 1) this.rollDir.copy(vh).normalize();
+      else this.rollDir.set(mv.x, 0, mv.z).normalize();
+    } else {
+      const over = (impact - p.hardLanding) / Math.max(1, p.crashFeet - p.hardLanding);
+      this.stunT = p.landStun * (1 + 1.5 * Math.min(1, over));
+    }
+  }
+
+  // The velocity the feet drive toward: the stick's run velocity, reached at
+  // groundAccel (speeding up) or groundDecel (braking / turning). In the air it
+  // just follows the body, so a landing carries its speed into the run and
+  // brakes from there. A roll keeps its speed; a heavy landing can barely move.
+  _runTarget(h) {
+    const p = this.p, rv = this.runVel;
+    if (!this.groundContact) { this._comVelH(rv); return; }
+    const want = this._tgt.copy(this.ctrl.move).setY(0)
+      .multiplyScalar((this.ctrl.sprint ? p.sprintSpeed : p.runSpeed) * this.standFactor);
+    let rate;
+    if (this.rollT > 0) { want.copy(rv); rate = 0; }
+    else {
+      if (this.stunT > 0) want.multiplyScalar(0.15);
+      rate = want.dot(rv) >= rv.lengthSq() - 1e-6 ? p.groundAccel : p.groundDecel;
+    }
+    const dv = want.sub(rv);
+    clampLen(dv, rate * h);
+    rv.add(dv);
+  }
+
   // Coulomb friction at the velocity level. The feet pursue the run velocity,
   // but only as hard as friction allows (|dv_t| <= mu * dv_n).
   _friction(h) {
     const p = this.p, v = this.v;
     const cf = this.contacts[F];
+    const was = this.groundContact, flight = this.airTime;
     this.groundContact = cf.active && cf.n.y > 0.6;
+    if (this.groundContact && !was && flight > 0.15) this._touchdown(Math.max(this.hitFeet, this._fall || 0));
     if (this.groundContact) { this.coyote = 0.12; this.airTime = 0; } else { this.coyote -= h; this.airTime += h; }
+    this._fall = Math.max(0, -this.v[H].y);
+    this._runTarget(h);
+    const standGrip = smoothstep(0, 0.5, this.standFactor);
 
     for (let i = 0; i < N; i++) {
       const c = this.contacts[i];
@@ -904,7 +1055,7 @@ export class Body {
       if (this.curl) { vi.copy(n).multiplyScalar(vn).add(this._vt.copy(vi).addScaledVector(n, -vn)); continue; } // the ball does the friction
       const tgt = this._tgt.set(0, 0, 0);
       if (i === F && this.groundContact) {
-        tgt.copy(this.ctrl.move).multiplyScalar((this.ctrl.sprint ? p.sprintSpeed : p.runSpeed) * this.standFactor);
+        tgt.copy(this.runVel).multiplyScalar(standGrip);
         tgt.addScaledVector(n, -tgt.dot(n));
       }
       const vt = this._vt.copy(vi).addScaledVector(n, -vn).sub(tgt);

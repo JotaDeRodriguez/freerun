@@ -87,7 +87,7 @@ const spawnAt = (name) => {
 const SPAWN = spawnAt(place);
 const SPAWN_YAW = Math.PI; // facing -z (Manhattan: uptown; training: down the courses)
 body.reset(SPAWN, SPAWN_YAW);
-const view = new CharacterView(scene);
+const view = new CharacterView(scene, world);
 const input = new Input(renderer.domElement);
 
 // aim marker
@@ -482,7 +482,7 @@ function frame(now) {
   };
   hudStats.innerHTML =
     `<span class="big">${st.speed.toFixed(1)}</span> m/s  <span class="lbl">(${(st.speed * 3.6).toFixed(0)} km/h · peak ${peakSpeed.toFixed(1)})</span>\n` +
-    `<span class="lbl">altitude</span>   ${com.y.toFixed(1)} m${body.groundContact ? '  <span class="a">grounded</span>' : ''}${sprinting ? '  <span class="a">sprint</span>' : ''}${body.wing ? '  <span class="a">wingsuit</span>' : ''}${body.chute ? '  <span class="a">parachute</span>' : ''}${body.curl ? '  <span class="a">curled</span>' : ''}\n` +
+    `<span class="lbl">altitude</span>   ${com.y.toFixed(1)} m${body.groundContact ? '  <span class="a">grounded</span>' : ''}${sprinting ? '  <span class="a">sprint</span>' : ''}${body.wing ? '  <span class="a">wingsuit</span>' : ''}${body.chute ? '  <span class="a">parachute</span>' : ''}${body.curl ? '  <span class="a">curled</span>' : ''}${body.rollT > 0 ? '  <span class="a">roll</span>' : ''}${body.stunT > 0 ? '  <span class="a">heavy landing</span>' : ''}\n` +
     `<span class="lbl">energy</span>     ${(st.energy / 1000).toFixed(2)} kJ  <span class="lbl">KE ${(st.ke / 1000).toFixed(1)} · PE ${(st.pe / 1000).toFixed(1)}</span>\n` +
     `<span class="lbl">muscle work</span> ${(body.muscleWork / 1000).toFixed(2)} kJ\n` +
     `<span class="lbl">hip power</span>  ${body.hipPower.toFixed(0).padStart(5)} W   <span class="lbl">arms</span> ${body.armPower.toFixed(0).padStart(4)} W\n` +
