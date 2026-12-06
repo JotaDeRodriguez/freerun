@@ -1,0 +1,947 @@
+// Strict-physics body for rope swinging.
+//
+// The body is 6 point masses:
+//   S  shoulders (head + upper torso)
+//   A  hands (arm mass; ropes are tied here, the shoulder muscle holds the arm)
+//   C  chest-front  \  C and B give the torso real roll/yaw inertia so the
+//   B  back         /  torso is a proper 3D rigid body (S, C, B, H)
+//   H  hips (pelvis + upper-leg mass)
+//   F  feet (lower-leg mass, so the legs have realistic inertia about the hip)
+//
+// Air drag acts on every part separately (by frontal area), so fast motion
+// makes the high-drag parts trail and spinning limbs feel the air.
+//
+// Wingsuit: lift + drag from the suit (flat-wing model on airspeed and angle of
+// attack, glide ratio ~2.5–3). The pilot steers by reshaping the body against the
+// air, modelled as an aerodynamic torque toward the attitude the stick asks for,
+// limited to (authority × dynamic pressure): no airspeed, no steering.
+//
+// Parachute (double-tap ✕ in the air): a ram-air canopy above the shoulders,
+// same lift/drag model with the canopy's own attitude (heading + trim pitch).
+// Toggles: stick left/right yaws and banks it, stick back pulls the brakes (flare).
+//
+// Crashes: hitting something at ≥ crashBody (feet: crashFeet), or sliding along
+// a floor faster than crashSlideBody (feet: crashSlideFeet). A crash makes the
+// body curl into a ball (hip + shoulder muscles tuck, knees bend so the leg is
+// half as long, elbows bend and the hands grab the shins) until it has stopped. Curled, the body meets the world as one
+// rounded ball (the curved back), so friction turns sliding into rolling and
+// rolling resistance bleeds the speed off.
+//
+// Rules for honesty:
+//   * The only external forces are gravity, air drag, rope tension and contact
+//     (ground / walls / roofs, including friction).
+//   * The hip and shoulder muscles are pure internal torques. The hip: +tau on the legs, -tau on the
+//     torso, each realised as a force couple. Net force = 0, net torque = 0,
+//     so it can't move the centre of mass or spin the body as a whole. It can
+//     only change the body's shape, which is exactly how a child pumps a swing.
+//   * Climbing the rope (shortening it) is power-limited: rate <= P / tension.
+//   * Balance torques while standing only exist while the feet touch the
+//     ground (they are the ground's reaction through the feet).
+//
+// Integrator: XPBD-style substepping (positions + constraint projection).
+
+import * as THREE from 'three';
+
+export const S = 0, C = 1, B = 2, H = 3, F = 4, A = 5;
+export const N = 6;
+const TORSO = [S, C, B, H];
+const UP = new THREE.Vector3(0, 1, 0);
+const DEG = Math.PI / 180;
+const clampLen = (v, m) => { const l = v.length(); if (l > m) v.multiplyScalar(m / l); return v; };
+const smoothstep = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+
+export const DEFAULTS = {
+  // body masses (kg) — total 75
+  mShoulders: 24, mChest: 5, mBack: 5, mHips: 27, mFeet: 8, mHands: 6,
+  // geometry (m)
+  torsoLen: 0.55, legLen: 0.9, chestDepth: 0.28, armLen: 0.62,
+
+  // shoulder muscle (internal torque between the arms and the torso, both arms together).
+  // Holding a rope it keeps the arms overhead, so the torso lines up with the rope
+  // instead of pivoting freely about the hands.
+  shoulderStiffness: 700,  // N·m / rad
+  shoulderDamping: 70,     // N·m·s / rad
+  shoulderMaxTorque: 220,  // N·m (two arms, ~110 each)
+
+  // hip muscle (internal torque)
+  hipStiffness: 900,   // N·m / rad
+  hipDamping: 60,      // N·m·s / rad
+  hipMaxTorque: 250,   // N·m (athletic hip flexors)
+  hipFlex: 110,        // deg, legs forward
+  hipExt: 50,          // deg, legs back
+  hipSide: 30,         // deg, legs sideways
+
+  // rope
+  autoClimb: true,       // holding a rope reels in; △ holds length, ✕ rappels
+  ropeRange: 90,         // m, max shot distance from hands
+  ropeSpeed: 120,        // m/s the web flies at before it grabs (0 = instant)
+  ropeCompliance: 1e-5,  // m/N (XPBD), 0 = inextensible
+  climbPower: 4000,      // W per rope: each held rope is reeled with its own power budget (superhuman; ~600 is an athlete)
+  climbMaxSpeed: 8,      // m/s with one rope; both ropes held → each hand on its own rope, twice as fast
+  climbBoost: 4,         // R1 multiplies arm power and climb speed cap (so both ropes + R1 = 8×)
+  descendSpeed: 5,       // m/s (paying out rope dissipates energy, no power cost)
+  minRopeLen: 1.2,
+  ropeWraps: true,       // rope bends around building edges (frictionless)
+
+  // ground
+  friction: 0.9,
+  runSpeed: 7,
+  sprintSpeed: 10,      // m/s (36 km/h, a fast human sprinter)
+  jumpSpeed: 10.1,      // m/s (~5.2 m jump; height = v²/2g)
+  uprightStiffness: 1500, uprightDamping: 150,
+  legUprightStiffness: 5000, legUprightDamping: 1200,
+
+  // wingsuit (✕ in the air with no rope)
+  wingArea: 0.9,         // m² effective (suit + body): ~43 m/s forward, ~15 m/s sink, like real suits
+  wingCL: 1.2,           // lift coefficient scale: CL = wingCL·sin 2α
+  wingCD0: 0.15,         // drag at zero angle of attack (CD = CD0 + sin²α)
+  wingAoA: 15,           // deg, trim angle of attack (stick forward → 3°, back → 35°)
+  wingBank: 60,          // deg, bank at full stick left/right
+  wingAuthority: 0.6,    // N·m of steering torque per Pa of dynamic pressure
+
+  // parachute (double-tap ✕ in the air)
+  chuteArea: 20,         // m² (sport ram-air canopy)
+  chuteCL: 1.0, chuteCD0: 0.12,
+  chuteTrim: 8,          // deg canopy pitched nose-down: ~10 m/s forward, ~5 m/s sink
+  chuteTurn: 80,         // deg/s yaw at full toggle
+  chuteOpenTime: 1.6,    // s to inflate
+
+  // crashes (m/s)
+  crashBody: 9, crashFeet: 20, crashSlideBody: 8, crashSlideFeet: 15,
+  ballRadius: 0.5,       // m, tucked body as a ball
+  rollResistance: 0.3,   // rolling resistance coefficient (≈3 m/s² of slowing)
+
+  // air
+  gravity: 9.81,
+  airDensity: 1.225,
+  dragCoef: 0.25,  // N / (m/s)^2 for the whole body (0.5·rho·Cd·A), split by part area
+
+  // sim
+  timeScale: 1,
+  substeps: 5,     // per 1/120 s step
+  iterations: 2,
+};
+
+const V = () => new THREE.Vector3();
+
+export class Body {
+  constructor(params, world) {
+    this.p = params;
+    this.world = world;
+    const mk = () => Array.from({ length: N }, V);
+    this.x = mk(); this.v = mk(); this.prev = mk(); this.f = mk();
+    this.xr = mk(); // positions at the previous fixed step (render interpolation)
+    this.m = new Float64Array(N);
+    this.w = new Float64Array(N);
+    this.radius = [0.22, 0.12, 0.12, 0.17, 0.1, 0.08];
+    // share of the body's frontal area (drag) per part: S C B H F A
+    this.dragShare = [0.24, 0.09, 0.09, 0.26, 0.2, 0.12];
+    this.cons = [];
+    this.contacts = Array.from({ length: N }, () => ({ active: false, n: V(), depth: 0 }));
+    this.ropes = [null, null];
+    this.groundContact = false;
+    this.coyote = 0;
+    this.jumpRequest = false;
+    this.ctrl = { move: V(), climb: 0, sprint: false, boost: false, stickX: 0, stickY: 0, toggleL: 0, toggleR: 0 };
+    this.wing = false;      // wingsuit deployed
+    this.chute = false;     // parachute open
+    this.chuteT = 0;
+    this.chuteHeading = new THREE.Vector3(0, 0, -1);
+    this.chuteForce = new THREE.Vector3(); // last canopy force (render: line direction)
+    this.curl = false;      // crashed: tucked into a ball until stopped
+    this.curlT = 0;
+    this.crash = -1;        // crash severity this step (m/s over the limit), -1 = none
+    this.slideBody = 0; this.slideFeet = 0;
+    this.hitBody = 0;       // largest impact speed this step (m/s), head/torso/hips
+    this.hitFeet = 0;       // … and feet
+    this.muscleWork = 0;
+    this.hipPower = 0;
+    this.armPower = 0;
+
+    // scratch
+    this._com = V(); this._vcom = V(); this._Iinv = new THREE.Matrix3(); this._omegaT = V();
+    this._alpha = V(); this._r = V(); this._tmp = V(); this._tmp2 = V();
+    this._down = V(); this._fwd = V(); this._right = V(); this._target = V();
+    this._l = V(); this._ld = V(); this._ax = V(); this._wl = V(); this._tau = V();
+    this._tgt = V(); this._vt = V();
+    this._wc = V(); this._wt = V(); this._ws = V(); this._armTgt = V();
+    this._bc = V(); this._bv = V(); this._bw = V(); this._bI = new THREE.Matrix3();
+    this._cv = V(); this._cn = V(); this._cf = V(); this._cr = V(); this._cl = V(); this._cF = V();
+    this._av = V(); this._au = V(); this._an = V(); this._al = V(); this._ar = V(); this._ah = V(); this._ad = V(); this._ae = V();
+
+    this.reset(new THREE.Vector3(), 0);
+  }
+
+  updateMasses() {
+    const p = this.p;
+    const m = [p.mShoulders, p.mChest, p.mBack, p.mHips, p.mFeet, p.mHands];
+    this.totalMass = 0;
+    for (let i = 0; i < N; i++) {
+      this.m[i] = Math.max(0.1, m[i]);
+      this.w[i] = 1 / this.m[i];
+      this.totalMass += this.m[i];
+    }
+  }
+
+  reset(pos, yaw) {
+    this.updateMasses();
+    const p = this.p, x = this.x;
+    const fwd = new THREE.Vector3(Math.sin(yaw), 0, Math.cos(yaw));
+    x[F].set(pos.x, pos.y + this.radius[F], pos.z); // feet just touching (a gap would start the get-up timer)
+    x[H].copy(x[F]); x[H].y += p.legLen;
+    x[S].copy(x[H]); x[S].y += p.torsoLen;
+    const mid = this._tmp.addVectors(x[S], x[H]).multiplyScalar(0.5);
+    x[C].copy(mid).addScaledVector(fwd, p.chestDepth);
+    x[B].copy(mid).addScaledVector(fwd, -p.chestDepth);
+    x[A].copy(x[S]).addScaledVector(fwd, 0.1); x[A].y -= Math.sqrt(p.armLen * p.armLen - 0.01); // arms hanging
+    for (let i = 0; i < N; i++) {
+      this.v[i].set(0, 0, 0);
+      this.prev[i].copy(x[i]);
+      this.xr[i].copy(x[i]);
+    }
+    const pairs = [[S, H], [S, C], [S, B], [H, C], [H, B], [C, B], [H, F], [S, A]];
+    this.cons = pairs.map(([a, b]) => [a, b, x[a].distanceTo(x[b])]);
+    this.legCon = this.cons[6]; // hip–feet: shortens when the knees bend (curl)
+    this.legRest = this.legCon[2];
+    this.armCon = this.cons[7]; // shoulder–hands: shortens when the elbows bend (curl)
+    this.armRest = this.armCon[2];
+    this.gripCon = [A, F, 0]; // curled: hands holding the shins
+    this.ropes = [null, null];
+    this.muscleWork = 0;
+    this.jumpRequest = false;
+    this.groundContact = true;
+    this.recover = 1;
+    this.standFactor = 1;
+    this.coyote = 0.1;
+    this.airTime = 0;
+    this.wing = false; this.chute = false; this.curl = false; this.crash = -1;
+  }
+
+  attachRope(hand, anchor) {
+    this.wing = false; // firing a rope stows the wingsuit
+    this.chute = false; // … and cuts the canopy away
+    const len = this.x[A].distanceTo(anchor);
+    this.ropes[hand] = {
+      anchor: anchor.clone(),
+      length: Math.max(this.p.minRopeLen, len), // total length, anchor → wraps → hands
+      wraps: [],   // {p, dir, sign}: edges the rope bends around, anchor-side first
+      fixed: 0,    // length of the rope locked between the anchor and the last wrap
+      lambda: 0,
+      tension: 0,
+    };
+  }
+
+  // Point the free part of the rope swings around (last wrap, or the anchor).
+  static pivot(r) { return r.wraps.length ? r.wraps[r.wraps.length - 1].p : r.anchor; }
+
+  // Rope wrapping. The free segment pivot→hands sweeps through space; when it
+  // starts to pass through a box, the first contact is an edge of that box, so
+  // the rope bends there and the edge becomes the new pivot. A wrap is undone
+  // when the rope straightens back past that edge. Total length is unchanged,
+  // so this is a frictionless edge: no energy added or removed.
+  _updateWraps(r) {
+    const world = this.world;
+    if (!this.p.ropeWraps || !world.segmentBox) return;
+    const S0 = this.prev[A], S1 = this.x[A];
+    const cr = this._wc, tmp = this._wt;
+    for (let iter = 0; iter < 4; iter++) {
+      // --- unwrap?
+      if (r.wraps.length) {
+        const w = r.wraps[r.wraps.length - 1];
+        const before = r.wraps.length > 1 ? r.wraps[r.wraps.length - 2].p : r.anchor;
+        cr.subVectors(w.p, before).cross(tmp.subVectors(S1, w.p));
+        if (cr.dot(w.dir) * w.sign <= 0 && !world.segmentBox(before, S1)) {
+          r.fixed -= w.p.distanceTo(before);
+          r.wraps.pop();
+          continue;
+        }
+      }
+      // --- wrap?
+      const P = Body.pivot(r);
+      if (!world.segmentBox(P, S1)) break;
+      // find the moment in this substep the rope first touched (binary search on the sweep)
+      let lo = 0, hi = 1;
+      const Sc = this._ws;
+      if (world.segmentBox(P, S0)) lo = hi = 1; // already blocked at start (tunnelled): use end pose
+      else {
+        for (let k = 0; k < 12; k++) {
+          const mid = (lo + hi) / 2;
+          Sc.lerpVectors(S0, S1, mid);
+          if (world.segmentBox(P, Sc)) hi = mid; else lo = mid;
+        }
+      }
+      Sc.lerpVectors(S0, S1, hi);
+      const box = world.segmentBox(P, Sc);
+      if (!box) break;
+      const wrap = world.contactEdge(box, P, Sc);
+      if (!wrap || wrap.p.distanceTo(P) < 0.05) break;
+      cr.subVectors(wrap.p, P).cross(tmp.subVectors(S1, wrap.p));
+      let sign = Math.sign(cr.dot(wrap.dir));
+      if (!sign) sign = Math.sign(cr.subVectors(wrap.p, P).cross(tmp.subVectors(S1, S0)).dot(wrap.dir)) || 1;
+      r.fixed += wrap.p.distanceTo(P);
+      r.wraps.push({ p: wrap.p, dir: wrap.dir, sign });
+    }
+    // the free segment can't be shorter than what's physically there
+    const minFree = 0.3;
+    if (r.length - r.fixed < minFree) r.length = r.fixed + minFree;
+  }
+
+  releaseRope(hand) { this.ropes[hand] = null; }
+
+  openChute() {
+    this.wing = false;
+    this.chute = true;
+    this.chuteT = 0;
+    // canopy faces the way you're travelling (or the way the chest faces)
+    const h = this.chuteHeading.set(0, 0, 0);
+    for (let i = 0; i < N; i++) h.addScaledVector(this.v[i], this.m[i]);
+    h.y = 0;
+    if (h.lengthSq() < 1) h.subVectors(this.x[C], this.x[B]).setY(0);
+    if (h.lengthSq() < 1e-6) h.set(0, 0, -1);
+    h.normalize();
+  }
+
+  get anyRope() { return !!(this.ropes[0] || this.ropes[1]); }
+
+  step(dt) {
+    for (let i = 0; i < N; i++) this.xr[i].copy(this.x[i]);
+    this.hitBody = 0; this.hitFeet = 0; this.slideBody = 0; this.slideFeet = 0; this.crash = -1;
+    const n = Math.max(1, Math.round(this.p.substeps));
+    const h = dt / n;
+    for (let s = 0; s < n; s++) this._substep(h);
+  }
+
+  // ---------------------------------------------------------------- substep
+  _substep(h) {
+    const p = this.p, x = this.x, v = this.v, f = this.f;
+    for (let i = 0; i < N; i++) f[i].set(0, 0, 0);
+
+    this._torsoState();
+
+    // torso frame
+    const down = this._down.subVectors(x[H], x[S]).normalize();
+    const fwd = this._fwd.subVectors(x[C], x[B]);
+    fwd.addScaledVector(down, -fwd.dot(down)).normalize();
+    const right = this._right.crossVectors(fwd, down); // = up × fwd
+
+    // ---- can we actually stand? Feet down, torso roughly upright, not faster than
+    // a run, and not being carried by the rope. Otherwise we're tumbling/sliding
+    // and the ground only gets to push back through normal contact + friction.
+    let stand = 0;
+    if (this.groundContact) {
+      const legUp = (x[H].y - x[F].y) / p.legLen;
+      const tiltF = smoothstep(Math.cos(55 * DEG), Math.cos(30 * DEG), -down.y) *
+        smoothstep(Math.cos(50 * DEG), Math.cos(25 * DEG), legUp);
+      const vc = this._tmp.set(0, 0, 0);
+      for (let i = 0; i < N; i++) vc.addScaledVector(v[i], this.m[i]);
+      const hs = Math.hypot(vc.x, vc.z) / this.totalMass;
+      const vmax = Math.max(p.runSpeed, p.sprintSpeed); // fastest the legs can carry you
+      const speedF = 1 - smoothstep(vmax + 1, vmax + 4, hs);
+      let T = 0;
+      for (const r of this.ropes) if (r) T += r.tension;
+      const ropeF = 1 - smoothstep(0.5, 0.9, T / (this.totalMass * p.gravity));
+      // slow get-up after coming to rest in a heap
+      if (hs < 1.5 && ropeF > 0.5) this.recover = Math.min(1, this.recover + h / 0.8);
+      else this.recover = Math.max(0, this.recover - h / 0.15);
+      stand = Math.max(tiltF * speedF, this.recover) * ropeF;
+      if (this.curl) stand = 0; // no standing up mid-roll
+    } else if (this.airTime > 0.1) { // a stride's flight phase or a 1 cm drop doesn't count
+      this.recover = Math.max(0, this.recover - h / 0.15);
+    }
+    this.standFactor = stand;
+
+    // ---- hip muscle target: legs follow the stick (unless standing), relative to the torso
+    const target = this._target.copy(down);
+    const mv = this.ctrl.move;
+    let lying = false;
+    if (!this.curl && !this.groundContact && !this.anyRope && v[H].lengthSq() < 2.25) {
+      for (let i = 0; i < N; i++) if (i !== F && i !== A && this.contacts[i].active) { lying = true; break; }
+    }
+    if (this.curl) { // crash: knees to the chest
+      const th = 130 * DEG;
+      target.multiplyScalar(Math.cos(th)).addScaledVector(fwd, Math.sin(th));
+    } else if (lying) { // lying still with the feet up: drop them to the floor to get up
+      target.set(0, -1, 0);
+    } else if (stand < 0.5 && !this.wing && mv.lengthSq() > 1e-4) { // in the suit the legs stay straight
+      const sf = mv.dot(fwd), sr = mv.dot(right);
+      const aF = sf >= 0 ? sf * p.hipFlex * DEG : sf * p.hipExt * DEG;
+      const aR = sr * p.hipSide * DEG;
+      const th = Math.hypot(aF, aR);
+      if (th > 1e-4) {
+        const s = Math.sin(th) / th;
+        target.multiplyScalar(Math.cos(th))
+          .addScaledVector(fwd, s * aF)
+          .addScaledVector(right, s * aR);
+      }
+    }
+    this._hipMotor(target, h);
+    this._shoulderMotor(down, fwd, stand, h);
+
+    if (stand > 0) this._groundBalance(down, fwd, stand);
+
+    // ---- air drag on each part (quadratic in that part's own speed); the
+    // wingsuit model includes the body's own drag
+    if (this.chute) this._chuteAero(h);
+    if (this.wing) this._wingAero();
+    else if (p.dragCoef > 0) {
+      for (let i = 0; i < N; i++) f[i].addScaledVector(v[i], -p.dragCoef * this.dragShare[i] * v[i].length());
+    }
+
+    // ---- jump: ground impulse through the feet
+    if (this.jumpRequest) {
+      this.jumpRequest = false;
+      if (this.coyote > 0) {
+        for (let i = 0; i < N; i++) v[i].y = Math.max(v[i].y, 0) + p.jumpSpeed;
+        this.coyote = 0;
+        this.groundContact = false;
+      }
+    }
+
+    // ---- integrate
+    for (let i = 0; i < N; i++) {
+      v[i].addScaledVector(f[i], this.w[i] * h);
+      v[i].y -= p.gravity * h;
+      this.prev[i].copy(x[i]);
+      x[i].addScaledVector(v[i], h);
+    }
+
+    for (const r of this.ropes) if (r) this._updateWraps(r);
+    this._ropeControl(h);
+
+    // ---- constraints
+    for (const r of this.ropes) if (r) r.lambda = 0;
+    const iters = Math.max(1, Math.round(p.iterations));
+    for (let it = 0; it < iters; it++) {
+      this._solveDistances();
+      this._solveRopes(h);
+    }
+    this._collide();
+    this._crashCheck(h);
+
+    // ---- velocities
+    const ih = 1 / h;
+    for (let i = 0; i < N; i++) v[i].subVectors(x[i], this.prev[i]).multiplyScalar(ih);
+
+    this._friction(h);
+    if (this.curl) this._ballRoll(h);
+    // knees bend to half the leg length, elbows to ~0.35 m, when curled; both
+    // straighten after (~0.2 s). The grip pulls the hands onto the shins.
+    const ease = (c, want) => { c[2] += Math.max(-2.5 * h, Math.min(2.5 * h, want - c[2])); };
+    ease(this.legCon, this.curl ? this.legRest * 0.5 : this.legRest);
+    ease(this.armCon, this.curl ? 0.35 : this.armRest);
+    if (this.curl) ease(this.gripCon, 0.15);
+
+    // rope tension (filtered) for HUD + climb power limit
+    const a = Math.min(1, h / 0.02);
+    for (const r of this.ropes) {
+      if (!r) continue;
+      const raw = -r.lambda / (h * h);
+      r.tension += (Math.max(0, raw) - r.tension) * a;
+    }
+  }
+
+  // Torso rigid-body state: COM, inverse inertia, angular velocity.
+  _torsoState() {
+    const x = this.x, v = this.v, m = this.m;
+    const com = this._com.set(0, 0, 0), vcom = this._vcom.set(0, 0, 0);
+    let M = 0;
+    for (const i of TORSO) {
+      com.addScaledVector(x[i], m[i]);
+      vcom.addScaledVector(v[i], m[i]);
+      M += m[i];
+    }
+    com.divideScalar(M); vcom.divideScalar(M);
+    let Ixx = 0, Iyy = 0, Izz = 0, Ixy = 0, Ixz = 0, Iyz = 0;
+    const L = this._omegaT.set(0, 0, 0);
+    const r = this._r, dv = this._tmp2;
+    for (const i of TORSO) {
+      r.subVectors(x[i], com);
+      const mi = m[i], rr = r.lengthSq();
+      Ixx += mi * (rr - r.x * r.x); Iyy += mi * (rr - r.y * r.y); Izz += mi * (rr - r.z * r.z);
+      Ixy -= mi * r.x * r.y; Ixz -= mi * r.x * r.z; Iyz -= mi * r.y * r.z;
+      dv.subVectors(v[i], vcom);
+      L.addScaledVector(dv.cross(r).negate(), mi); // r × dv
+    }
+    this._Iinv.set(Ixx, Ixy, Ixz, Ixy, Iyy, Iyz, Ixz, Iyz, Izz).invert();
+    L.applyMatrix3(this._Iinv); // omega
+  }
+
+  // Apply pure torque to the torso rigid body: f_i = m_i (alpha × r_i).
+  // Sum f_i = 0 and sum r_i × f_i = I alpha = tau, exactly.
+  _applyTorsoTorque(tau) {
+    const alpha = this._alpha.copy(tau).applyMatrix3(this._Iinv);
+    const r = this._r, fi = this._tmp2;
+    for (const i of TORSO) {
+      r.subVectors(this.x[i], this._com);
+      fi.crossVectors(alpha, r).multiplyScalar(this.m[i]);
+      this.f[i].add(fi);
+    }
+  }
+
+  // Internal hip torque: +tau on legs, -tau on torso.
+  _hipMotor(target, h) {
+    const p = this.p, x = this.x, v = this.v;
+    const l = this._l.subVectors(x[F], x[H]);
+    const ll = l.lengthSq();
+    const ld = this._ld.copy(l).divideScalar(Math.sqrt(ll));
+    const ax = this._ax.crossVectors(ld, target);
+    const sinA = ax.length(), cosA = ld.dot(target);
+    const ang = Math.atan2(sinA, cosA);
+    if (sinA > 1e-9) ax.multiplyScalar(ang / sinA); else ax.set(0, 0, 0);
+
+    const wl = this._wl.crossVectors(l, this._tmp.subVectors(v[F], v[H])).divideScalar(ll);
+    wl.sub(this._omegaT); // relative angular velocity legs vs torso
+
+    const tau = this._tau.copy(ax).multiplyScalar(p.hipStiffness).addScaledVector(wl, -p.hipDamping);
+    tau.addScaledVector(ld, -tau.dot(ld)); // a segment can't take torque along its own axis
+    const tm = tau.length();
+    if (tm > p.hipMaxTorque) tau.multiplyScalar(p.hipMaxTorque / tm);
+
+    this.hipPower = tau.dot(wl);
+    if (this.hipPower > 0) this.muscleWork += this.hipPower * h;
+
+    // couple on the legs: force at F, opposite at H (moment = tau)
+    const fF = this._tmp.crossVectors(tau, l).divideScalar(ll);
+    this.f[F].add(fF);
+    this.f[H].sub(fF);
+    // reaction on the torso
+    this._applyTorsoTorque(tau.negate());
+  }
+
+  // Internal shoulder torque: +tau on the arms (S→A), -tau on the torso.
+  // Holding a rope the arms go overhead; in the air with no rope they stay up
+  // and forward, ready to shoot (a small move from overhead, so letting go
+  // doesn't whip the torso round); standing, they hang.
+  _shoulderMotor(down, fwd, stand, h) {
+    const p = this.p, x = this.x, v = this.v;
+    const tgt = this._armTgt;
+    if (this.anyRope) tgt.copy(down).negate();
+    else if (this.curl) tgt.copy(down).multiplyScalar(0.35).addScaledVector(fwd, 0.94); // hugging the knees
+    else if (this.wing) tgt.copy(down).multiplyScalar(0.94).addScaledVector(fwd, -0.34); // arms back along the suit
+    else {
+      // hanging by the sides, blending to "up and forward" once properly airborne
+      // (not for the odd frame the feet leave the ground while running)
+      const air = stand > 0.5 ? 0 : smoothstep(0.1, 0.4, this.airTime);
+      tgt.copy(down).multiplyScalar(0.985 - 1.785 * air).addScaledVector(fwd, 0.17 + 0.43 * air);
+    }
+    tgt.normalize();
+    const l = this._l.subVectors(x[A], x[S]);
+    const ll = l.lengthSq();
+    const ld = this._ld.copy(l).divideScalar(Math.sqrt(ll));
+    const ax = this._ax.crossVectors(ld, tgt);
+    const sinA = ax.length(), cosA = ld.dot(tgt);
+    if (sinA > 1e-9) ax.multiplyScalar(Math.atan2(sinA, cosA) / sinA);
+    else if (cosA < 0) ax.crossVectors(ld, fwd).normalize().multiplyScalar(Math.PI); // exactly opposite: pick a side
+    else ax.set(0, 0, 0);
+    const wl = this._wl.crossVectors(l, this._tmp.subVectors(v[A], v[S])).divideScalar(ll);
+    wl.sub(this._omegaT);
+    const tau = this._tau.copy(ax).multiplyScalar(p.shoulderStiffness).addScaledVector(wl, -p.shoulderDamping);
+    tau.addScaledVector(ld, -tau.dot(ld));
+    const tm = tau.length();
+    if (tm > p.shoulderMaxTorque) tau.multiplyScalar(p.shoulderMaxTorque / tm);
+    const pw = tau.dot(wl);
+    if (pw > 0) this.muscleWork += pw * h;
+    const fA = this._tmp.crossVectors(tau, l).divideScalar(ll);
+    this.f[A].add(fA);
+    this.f[S].sub(fA);
+    this._applyTorsoTorque(tau.negate());
+  }
+
+  // Standing balance. Only runs while the feet are on a surface: this is the
+  // ground pushing back through the feet, so it's an external torque.
+  _groundBalance(down, fwd, k = 1) {
+    const p = this.p, x = this.x, v = this.v;
+    // torso upright (+ yaw toward run direction)
+    const up = this._tmp.copy(down).negate();
+    const ax = this._ax.crossVectors(up, UP);
+    const s = ax.length(), c = up.dot(UP);
+    if (s > 1e-9) ax.multiplyScalar(Math.atan2(s, c) / s); else ax.set(0, 0, 0);
+    const mv = this.ctrl.move;
+    if (mv.lengthSq() > 0.02) {
+      const fx = fwd.x, fz = fwd.z, fl = Math.hypot(fx, fz);
+      const ml = Math.hypot(mv.x, mv.z);
+      if (fl > 1e-3 && ml > 1e-3) {
+        const cx = fx / fl, cz = fz / fl, dx = mv.x / ml, dz = mv.z / ml;
+        const yawErr = Math.atan2(cz * dx - cx * dz, cx * dx + cz * dz);
+        ax.y += yawErr * 0.5;
+      }
+    }
+    // rate-limited righting: pursue a capped angular velocity instead of a raw spring,
+    // so getting up from a heap is a smooth rise rather than a launch
+    const tau = this._tau.copy(ax).multiplyScalar(p.uprightDamping > 0 ? p.uprightStiffness / p.uprightDamping : 0);
+    clampLen(tau, 2.5);
+    tau.sub(this._omegaT).multiplyScalar(p.uprightDamping * k);
+    const tm = tau.length(), tmax = 900 * k;
+    if (tm > tmax) tau.multiplyScalar(tmax / tm);
+    this._applyTorsoTorque(tau);
+
+    // legs upright about the feet
+    const l = this._l.subVectors(x[H], x[F]);
+    const ll = l.lengthSq();
+    const ld = this._ld.copy(l).divideScalar(Math.sqrt(ll));
+    const a2 = this._ax.crossVectors(ld, UP);
+    const s2 = a2.length(), c2 = ld.dot(UP);
+    if (s2 > 1e-9) a2.multiplyScalar(Math.atan2(s2, c2) / s2); else a2.set(0, 0, 0);
+    const wl = this._wl.crossVectors(l, this._tmp.subVectors(v[H], v[F])).divideScalar(ll);
+    const tl = this._tau.copy(a2).multiplyScalar(p.legUprightDamping > 0 ? p.legUprightStiffness / p.legUprightDamping : 0);
+    clampLen(tl, 1.8);
+    tl.sub(wl).multiplyScalar(p.legUprightDamping * k);
+    tl.addScaledVector(ld, -tl.dot(ld));
+    const tlm = tl.length(), tlmax = 1600 * k;
+    if (tlm > tlmax) tl.multiplyScalar(tlmax / tlm);
+    const fH = this._tmp.crossVectors(tl, l).divideScalar(ll);
+    this.f[H].add(fH);
+    this.f[F].sub(fH);
+  }
+
+  // Climb (shorten) is limited by arm power; paying out is free (dissipative).
+  // Each rope is reeled by its own power budget (rate <= P / that rope's tension),
+  // so with both ropes held the load splits and you climb about twice as fast.
+  _ropeControl(h) {
+    const p = this.p;
+    let count = 0;
+    for (const r of this.ropes) if (r) count++;
+    this.armPower = 0;
+    if (!count) return;
+    const c = this.ctrl.climb;
+    const maxLen = p.ropeRange * 1.5;
+    if (c > 0) {
+      const k = this.ctrl.boost ? p.climbBoost : 1;
+      const cap = p.climbMaxSpeed * count * k, P = p.climbPower * k;
+      for (const r of this.ropes) {
+        if (!r) continue;
+        const rate = Math.min(cap, P / Math.max(r.tension, 1)) * c;
+        r.length = Math.max(r.fixed + p.minRopeLen, r.length - rate * h);
+        this.armPower += rate * r.tension;
+      }
+      this.muscleWork += this.armPower * h;
+    } else if (c < 0) {
+      const rate = p.descendSpeed * -c;
+      for (const r of this.ropes) if (r) r.length = Math.min(r.fixed + maxLen, r.length + rate * h);
+    }
+  }
+
+  _solveDistances() {
+    const x = this.x, w = this.w, d = this._tmp;
+    for (const [a, b, rest] of this.cons) {
+      d.subVectors(x[b], x[a]);
+      const len = d.length();
+      if (len < 1e-9) continue;
+      const corr = (len - rest) / (len * (w[a] + w[b]));
+      x[a].addScaledVector(d, corr * w[a]);
+      x[b].addScaledVector(d, -corr * w[b]);
+    }
+    if (this.curl) { // hands on the shins (one-sided: can't push them apart)
+      const [a, b, rest] = this.gripCon;
+      d.subVectors(x[b], x[a]);
+      const len = d.length();
+      if (len > rest && len > 1e-9) {
+        const corr = (len - rest) / (len * (w[a] + w[b]));
+        x[a].addScaledVector(d, corr * w[a]);
+        x[b].addScaledVector(d, -corr * w[b]);
+      }
+    }
+  }
+
+  // One-sided (rope) XPBD constraint between hands and a static anchor.
+  _solveRopes(h) {
+    const x = this.x, ws = this.w[A], d = this._tmp;
+    const alphaT = this.p.ropeCompliance / (h * h);
+    for (const r of this.ropes) {
+      if (!r) continue;
+      d.subVectors(x[A], Body.pivot(r));
+      const len = d.length();
+      const Cc = len - (r.length - r.fixed);
+      if (Cc <= 0 || len < 1e-9) continue;
+      const dl = (-Cc - alphaT * r.lambda) / (ws + alphaT);
+      r.lambda += dl;
+      x[A].addScaledVector(d, (dl * ws) / len);
+    }
+  }
+
+  _collide() {
+    const x = this.x, boxes = this.world;
+    for (let i = 0; i < N; i++) {
+      const c = this.contacts[i];
+      c.active = false; c.depth = 0;
+      if (this.curl) continue; // curled: only the ball touches the world (_ballRoll)
+      const p = x[i], r = this.radius[i];
+      if (p.y < r) {
+        c.active = true; c.depth = r - p.y; c.n.set(0, 1, 0);
+        p.y = r;
+      }
+      const list = boxes.query(p.x, p.z);
+      for (let k = 0; k < list.length; k++) {
+        const b = list[k];
+        const mn = b.min, mx = b.max;
+        if (p.x <= mn.x - r || p.x >= mx.x + r || p.y <= mn.y - r || p.y >= mx.y + r ||
+            p.z <= mn.z - r || p.z >= mx.z + r) continue;
+        const dxn = p.x - (mn.x - r), dxp = mx.x + r - p.x;
+        const dyn = p.y - (mn.y - r), dyp = mx.y + r - p.y;
+        const dzn = p.z - (mn.z - r), dzp = mx.z + r - p.z;
+        let d = dxn, ax = 0, sgn = -1;
+        if (dxp < d) { d = dxp; ax = 0; sgn = 1; }
+        if (dyn < d) { d = dyn; ax = 1; sgn = -1; }
+        if (dyp < d) { d = dyp; ax = 1; sgn = 1; }
+        if (dzn < d) { d = dzn; ax = 2; sgn = -1; }
+        if (dzp < d) { d = dzp; ax = 2; sgn = 1; }
+        if (ax === 0) p.x += sgn * d; else if (ax === 1) p.y += sgn * d; else p.z += sgn * d;
+        if (d > c.depth || !c.active) {
+          c.depth = Math.max(d, c.depth);
+          c.n.set(ax === 0 ? sgn : 0, ax === 1 ? sgn : 0, ax === 2 ? sgn : 0);
+        }
+        c.active = true;
+      }
+      if (c.active) {
+        // impact speed: how fast this part was moving into the surface
+        const vin = -this.v[i].dot(c.n);
+        if (i === F) this.hitFeet = Math.max(this.hitFeet, vin);
+        else if (i !== A) this.hitBody = Math.max(this.hitBody, vin);
+        if (i !== A) this.wing = false; // touching anything with the body stows the suit
+        if (i !== A && c.n.y > 0.6) { // on a floor/roof: how fast is it sliding?
+          const vt = Math.sqrt(Math.max(0, this.v[i].lengthSq() - vin * vin));
+          if (i === F) this.slideFeet = Math.max(this.slideFeet, vt);
+          else this.slideBody = Math.max(this.slideBody, vt);
+          this.chute = false; // landed: the canopy collapses
+        }
+      }
+    }
+  }
+
+  // Curled: the body touches the world as one ball of radius ballRadius around
+  // its COM. Rigid-body contact: no bounce, Coulomb friction at the contact
+  // point (sliding → rolling), plus rolling resistance.
+  _ballRoll(h) {
+    const p = this.p, x = this.x, v = this.v, M = this.totalMass, R = p.ballRadius;
+    this._bodyState();
+    const com = this._bc;
+    // deepest contact: ground plane or a box
+    let depth = R - com.y;
+    const n = this._cn.set(0, 1, 0), d = this._cf;
+    for (const b of this.world.query(com.x, com.z)) {
+      d.set(Math.max(b.min.x, Math.min(com.x, b.max.x)), Math.max(b.min.y, Math.min(com.y, b.max.y)), Math.max(b.min.z, Math.min(com.z, b.max.z)));
+      d.subVectors(com, d);
+      const dist = d.length();
+      if (dist > 1e-6 && R - dist > depth) { depth = R - dist; n.copy(d).divideScalar(dist); }
+    }
+    this.ballTouch = depth > 0;
+    if (depth <= 0) return;
+    for (let i = 0; i < N; i++) x[i].addScaledVector(n, depth); // push the ball out (rigid shift)
+    const Ii = this._bI, w = this._bw;
+    const r = this._cr.copy(n).multiplyScalar(-R); // COM → contact point
+    const tmp = this._cl, tmp2 = this._cF;
+    const kOf = (dir) => 1 / M + dir.dot(tmp.crossVectors(r, dir).applyMatrix3(Ii).cross(r));
+    const contactVel = (out) => out.crossVectors(w, r).add(this._bv);
+    const apply = (J, atContact) => { // impulse J at the contact (or the COM)
+      const dv = tmp2.copy(J).divideScalar(M);
+      const dw = atContact ? this._ae.crossVectors(r, J).applyMatrix3(Ii) : this._ae.set(0, 0, 0);
+      this._bv.add(dv); w.add(dw);
+      for (let i = 0; i < N; i++) v[i].add(dv).add(tmp.subVectors(x[i], com).cross(dw).negate());
+    };
+    // normal: no bounce
+    const vcp = contactVel(this._ah);
+    const vn = vcp.dot(n);
+    let Jn = 0;
+    if (vn < 0) { Jn = -vn / kOf(n); apply(this._ad.copy(n).multiplyScalar(Jn), true); }
+    Jn = Math.max(Jn, M * p.gravity * h * Math.max(0, n.y)); // resting support
+    // friction at the contact point: remove slip, at most μ·Jn
+    contactVel(vcp);
+    const vt = vcp.addScaledVector(n, -vcp.dot(n));
+    const slip = vt.length();
+    if (slip > 1e-6) {
+      const t = this._ad.copy(vt).divideScalar(slip);
+      const Jt = Math.min(slip / kOf(t), p.friction * Jn);
+      apply(t.multiplyScalar(-Jt), true);
+    }
+    // rolling resistance on the COM's tangential motion
+    const vct = this._ah.copy(this._bv).addScaledVector(n, -this._bv.dot(n));
+    const sp = vct.length();
+    if (sp > 1e-6) apply(vct.multiplyScalar(-Math.min(p.rollResistance * Jn, M * sp) / sp), false);
+  }
+
+  // A crash (hard hit or fast slide) curls the body into a ball until it has
+  // come to rest (or has been airborne/still for a moment).
+  _crashCheck(h) {
+    const p = this.p;
+    if (!this.curl) {
+      const sev = Math.max(this.hitBody - p.crashBody, this.hitFeet - p.crashFeet,
+        this.slideBody - p.crashSlideBody, this.slideFeet - p.crashSlideFeet);
+      if (sev >= 0) {
+        this.crash = Math.max(this.crash, sev);
+        this.curl = true; this.curlT = 0; this.curlAir = 0; this.ballTouch = true;
+        this.gripCon[2] = this.x[A].distanceTo(this.x[F]); // grab from where the hands are
+        this.wing = false; this.chute = false;
+      }
+      return;
+    }
+    const touching = !!this.ballTouch;
+    const sp = this.v[H].length();
+    if (touching && sp < 2) this.curlT += h; else if (touching) this.curlT = 0;
+    this.curlAir = touching ? 0 : (this.curlAir || 0) + h; // thrown clear / swinging away
+    if (this.curlT > 0.6 || this.curlAir > 1.2) { this.curl = false; this.curlAir = 0; }
+  }
+
+  // Parachute: canopy force at the harness (shoulders/chest), so the body hangs below it.
+  _chuteAero(h) {
+    const p = this.p, f = this.f, m = this.m, v = this.v;
+    this.chuteT += h;
+    const open = smoothstep(0, p.chuteOpenTime, this.chuteT);
+    const vc = this._cv.set(0, 0, 0);
+    for (let i = 0; i < N; i++) vc.addScaledVector(v[i], m[i]);
+    vc.divideScalar(this.totalMass);
+    const sp = vc.length();
+    // toggles (L2 / R2 pull the left / right lines; the stick adds a little):
+    // one side yaws + banks the canopy that way, both together are the brakes
+    const tl = this.ctrl.toggleL, tr = this.ctrl.toggleR;
+    const sx = Math.max(-1, Math.min(1, tr - tl + 0.3 * this.ctrl.stickX));
+    const brake = Math.min(1, Math.min(tl, tr) + 0.3 * Math.max(0, -this.ctrl.stickY));
+    const hd = this.chuteHeading, yaw = -sx * p.chuteTurn * DEG * h;
+    const cy = Math.cos(yaw), sy = Math.sin(yaw);
+    hd.set(hd.x * cy + hd.z * sy, 0, -hd.x * sy + hd.z * cy).normalize();
+    this.chuteForce.set(0, 0, 0);
+    if (sp < 0.3 || open <= 0) return;
+    const tau = (p.chuteTrim - 14 * brake) * DEG;
+    const nc = this._cn.copy(UP).multiplyScalar(Math.cos(tau)).addScaledVector(hd, Math.sin(tau));
+    const right = this._cr.crossVectors(hd, UP);
+    const bank = sx * 20 * DEG;
+    nc.multiplyScalar(Math.cos(bank)).addScaledVector(right, Math.sin(bank));
+    const vh = this._cf.copy(vc).divideScalar(sp);
+    const q = 0.5 * p.airDensity * sp * sp;
+    const sa = Math.max(-1, Math.min(1, -vh.dot(nc)));      // air hitting the canopy's underside
+    const alpha = Math.asin(sa);
+    const CL = p.chuteCL * (1 + 0.6 * brake) * Math.sin(2 * alpha);
+    const CD = p.chuteCD0 + 0.25 * brake + 0.1 * Math.abs(tr - tl) + sa * sa;
+    const lift = this._cl.copy(nc).addScaledVector(vh, -nc.dot(vh));
+    const ll = lift.length();
+    if (ll > 1e-6) lift.divideScalar(ll); else lift.set(0, 0, 0);
+    const F = this._cF.copy(lift).multiplyScalar(q * p.chuteArea * open * CL).addScaledVector(vh, -q * p.chuteArea * open * CD);
+    this.chuteForce.copy(F);
+    f[S].addScaledVector(F, 0.6); f[C].addScaledVector(F, 0.2); f[B].addScaledVector(F, 0.2);
+  }
+
+  // Whole-body COM, inverse inertia and angular velocity (all particles).
+  _bodyState() {
+    const x = this.x, v = this.v, m = this.m;
+    const com = this._bc.set(0, 0, 0), vcom = this._bv.set(0, 0, 0);
+    for (let i = 0; i < N; i++) { com.addScaledVector(x[i], m[i]); vcom.addScaledVector(v[i], m[i]); }
+    com.divideScalar(this.totalMass); vcom.divideScalar(this.totalMass);
+    let Ixx = 0, Iyy = 0, Izz = 0, Ixy = 0, Ixz = 0, Iyz = 0;
+    const L = this._bw.set(0, 0, 0), r = this._r, dv = this._tmp2;
+    for (let i = 0; i < N; i++) {
+      r.subVectors(x[i], com);
+      const mi = m[i], rr = r.lengthSq();
+      Ixx += mi * (rr - r.x * r.x); Iyy += mi * (rr - r.y * r.y); Izz += mi * (rr - r.z * r.z);
+      Ixy -= mi * r.x * r.y; Ixz -= mi * r.x * r.z; Iyz -= mi * r.y * r.z;
+      dv.subVectors(v[i], vcom);
+      L.addScaledVector(dv.cross(r).negate(), m[i]);
+    }
+    this._bI.set(Ixx, Ixy, Ixz, Ixy, Iyy, Iyz, Ixz, Iyz, Izz).invert();
+    L.applyMatrix3(this._bI); // omega
+  }
+
+  // Wingsuit aerodynamics: lift + drag at the COM, plus the pilot's steering torque.
+  _wingAero() {
+    const p = this.p, x = this.x, f = this.f, m = this.m;
+    this._bodyState();
+    const vc = this._bv, sp = vc.length();
+    if (sp < 0.5) return;
+    const vh = this._av.copy(vc).divideScalar(sp);
+    const head = this._au.subVectors(x[S], x[H]).normalize();
+    const belly = this._an.subVectors(x[C], x[B]);
+    belly.addScaledVector(head, -belly.dot(head)).normalize();
+    const q = 0.5 * p.airDensity * sp * sp;
+    // angle of attack: air hitting the belly is positive
+    const sa = Math.max(-1, Math.min(1, vh.dot(belly)));
+    const alpha = Math.asin(sa);
+    const CL = p.wingCL * Math.sin(2 * alpha);
+    const CD = p.wingCD0 + sa * sa;
+    const lift = this._al.copy(belly).negate().addScaledVector(vh, sa); // -belly, perpendicular to v
+    const ll = lift.length();
+    if (ll > 1e-6) lift.divideScalar(ll); else lift.set(0, 0, 0);
+    const Fx = this._ar.copy(lift).multiplyScalar(q * p.wingArea * CL).addScaledVector(vh, -q * p.wingArea * CD);
+    for (let i = 0; i < N; i++) f[i].addScaledVector(Fx, m[i] / this.totalMass);
+
+    // pilot: wanted attitude = flight path + angle of attack, banked by the stick
+    const u = this._ah.copy(UP).addScaledVector(vh, -vh.dot(UP));
+    if (u.lengthSq() < 0.01) u.copy(head).addScaledVector(vh, -vh.dot(head)); // falling straight down
+    if (u.lengthSq() < 1e-6) return;
+    u.normalize();
+    const right = this._ad.crossVectors(vh, u);
+    const bank = this.ctrl.stickX * p.wingBank * DEG;
+    u.multiplyScalar(Math.cos(bank)).addScaledVector(right, Math.sin(bank));
+    const sy = this.ctrl.stickY;
+    const aT = (p.wingAoA + (sy > 0 ? -sy * (p.wingAoA - 3) : -sy * (35 - p.wingAoA))) * DEG;
+    const ca = Math.cos(aT), sn = Math.sin(aT);
+    const hD = this._ae.copy(vh).multiplyScalar(ca).addScaledVector(u, sn);        // head wanted
+    const nD = right.copy(vh).multiplyScalar(sn).addScaledVector(u, -ca);           // belly wanted
+    const err = this._tmp.crossVectors(head, hD).add(this._tmp2.crossVectors(belly, nD)).multiplyScalar(0.5);
+    const tau = this._tau.copy(err).multiplyScalar(160).addScaledVector(this._bw, -50);
+    const tmax = p.wingAuthority * q, tm = tau.length();
+    if (tm > tmax) tau.multiplyScalar(tmax / tm);
+    // apply as a pure torque on the whole body: f_i = m_i (I⁻¹τ × r_i)
+    const al = this._alpha.copy(tau).applyMatrix3(this._bI), r = this._r, fi = this._tmp2;
+    for (let i = 0; i < N; i++) {
+      r.subVectors(x[i], this._bc);
+      fi.crossVectors(al, r).multiplyScalar(m[i]);
+      f[i].add(fi);
+    }
+  }
+
+  // Coulomb friction at the velocity level. The feet pursue the run velocity,
+  // but only as hard as friction allows (|dv_t| <= mu * dv_n).
+  _friction(h) {
+    const p = this.p, v = this.v;
+    const cf = this.contacts[F];
+    this.groundContact = cf.active && cf.n.y > 0.6;
+    if (this.groundContact) { this.coyote = 0.12; this.airTime = 0; } else { this.coyote -= h; this.airTime += h; }
+
+    for (let i = 0; i < N; i++) {
+      const c = this.contacts[i];
+      if (!c.active) continue;
+      const n = c.n, vi = v[i];
+      let vn = vi.dot(n);
+      if (vn < 0) { vi.addScaledVector(n, -vn); vn = 0; }
+      if (this.curl) { vi.copy(n).multiplyScalar(vn).add(this._vt.copy(vi).addScaledVector(n, -vn)); continue; } // the ball does the friction
+      const tgt = this._tgt.set(0, 0, 0);
+      if (i === F && this.groundContact) {
+        tgt.copy(this.ctrl.move).multiplyScalar((this.ctrl.sprint ? p.sprintSpeed : p.runSpeed) * this.standFactor);
+        tgt.addScaledVector(n, -tgt.dot(n));
+      }
+      const vt = this._vt.copy(vi).addScaledVector(n, -vn).sub(tgt);
+      const mag = vt.length();
+      const maxD = p.friction * c.depth / h;
+      if (mag <= maxD) vt.set(0, 0, 0); else vt.multiplyScalar(1 - maxD / mag);
+      vi.copy(n).multiplyScalar(vn).add(vt).add(tgt);
+    }
+  }
+
+  // ----------------------------------------------------------------- stats
+  stats(out = {}) {
+    const x = this.x, v = this.v, m = this.m, g = this.p.gravity;
+    const com = out.com || (out.com = V());
+    const vel = out.vel || (out.vel = V());
+    const P = out.P || (out.P = V());
+    const L = out.L || (out.L = V());
+    com.set(0, 0, 0); vel.set(0, 0, 0);
+    let ke = 0, pe = 0;
+    for (let i = 0; i < N; i++) {
+      com.addScaledVector(x[i], m[i]);
+      vel.addScaledVector(v[i], m[i]);
+      ke += 0.5 * m[i] * v[i].lengthSq();
+      pe += m[i] * g * x[i].y;
+    }
+    P.copy(vel);
+    com.divideScalar(this.totalMass);
+    vel.divideScalar(this.totalMass);
+    L.set(0, 0, 0);
+    const r = this._r, t = this._tmp2;
+    for (let i = 0; i < N; i++) {
+      r.subVectors(x[i], com);
+      t.crossVectors(r, v[i]).multiplyScalar(m[i]);
+      L.add(t);
+    }
+    out.ke = ke; out.pe = pe; out.energy = ke + pe;
+    out.speed = vel.length();
+    return out;
+  }
+}
