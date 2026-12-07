@@ -69,6 +69,13 @@ scene.add(sun, sun.target);
 const world = new World(scene, renderer, city, stage.build);
 const body = new Body(params, world);
 const PLACE_KEY = stageDef.id === 'midtown' ? 'freerun.place' : `freerun.place.${stageDef.id}`;
+// a spot picked from the aerial map (P / D-pad left), kept per stage
+const PICKED = 'Picked spot (map)';
+const PICK_KEY = `freerun.picked.${stageDef.id}`;
+try {
+  const p = JSON.parse(localStorage.getItem(PICK_KEY) || 'null');
+  if (Array.isArray(p) && p.length === 3) stage.places = { [PICKED]: p, ...stage.places };
+} catch { /* ignore */ }
 const places = Object.keys(stage.places);
 let place = (() => { try { return localStorage.getItem(PLACE_KEY); } catch { return null; } })();
 if (!places.includes(place)) place = places[0] || null;
@@ -190,14 +197,15 @@ const goStage = (id) => {
 };
 gui.add({ stage: stageDef.id }, 'stage', Object.fromEntries(STAGES.map((st) => [st.name, st.id])))
   .name('stage (touchpad / M)').onChange(goStage);
-if (places.length > 1) {
-  gui.add({ place }, 'place', places).name('location').onChange((name) => {
-    place = name;
-    try { localStorage.setItem(PLACE_KEY, name); } catch { /* ignore */ }
-    SPAWN.copy(spawnAt(name));
-    respawn();
-  });
-}
+const placeObj = { place };
+const onPlace = (name) => {
+  place = name;
+  try { localStorage.setItem(PLACE_KEY, name); } catch { /* ignore */ }
+  SPAWN.copy(spawnAt(name));
+  respawn();
+};
+let placeCtl = gui.add(placeObj, 'place', places).name('location').onChange(onPlace);
+gui.add({ map: () => aerial.toggle(true) }, 'map').name('pick spawn on map (P)');
 if (stage.roofSpawn) gui.add(spawnOpts, 'roof').name('spawn on a roof').onChange((v) => {
   try { localStorage.setItem(ROOF_KEY, v ? '1' : '0'); } catch { /* ignore */ }
   SPAWN.copy(spawnAt(place));
@@ -287,6 +295,170 @@ function respawn() {
   flash('respawned');
 }
 
+// ---------------------------------------------------------------- aerial spawn picker
+// P / D-pad left: fly up over the stage, pan / zoom / rotate, click (or ✕ on the
+// centre cross) to put the spawn there. Roof tops are used as they are; a click
+// on a wall drops you on the nearest open street instead.
+const aerial = (() => {
+  const target = new THREE.Vector3(), ray = new THREE.Raycaster(), ndc = new THREE.Vector2();
+  const hintEl = $('maphint'), crossEl = $('mapcross');
+  let yaw = 0, tilt = 0.25, height = 300, savedFog = null;
+  const cursor = { x: 0, y: 0, inside: false, drag: 0, moved: 0, lx: 0, ly: 0 };
+  const hover = { pt: null, spawn: null };
+  const el = renderer.domElement;
+
+  // markers: a tall beam + ring on the spot under the cursor (green) and at the current spawn (orange)
+  const mk = (color, opacity) => {
+    const g = new THREE.Group();
+    const beam = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.5, 1, 10, 1, true).translate(0, 0.5, 0),
+      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: opacity * 0.6, depthWrite: false }));
+    const ring = new THREE.Mesh(new THREE.RingGeometry(1.2, 2, 32).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({ color, transparent: true, opacity, side: THREE.DoubleSide, depthTest: false }));
+    ring.renderOrder = 12;
+    g.add(beam, ring); g.visible = false; g.beam = beam;
+    scene.add(g);
+    return g;
+  };
+  const hoverMk = mk('#7dff9a', 0.95), spawnMk = mk('#ff8a1f', 0.8);
+  const placeMk = (m, p) => {
+    m.position.copy(p);
+    const s = Math.max(0.6, height / 120);
+    m.scale.set(s, 1, s);
+    m.beam.scale.y = Math.max(30, height * 0.4);
+  };
+
+  // where a pick would put the character
+  const spawnFor = (hit) => {
+    if (hit.normal.y > 0.5 && hit.point.y > 0.05) return hit.point.clone();       // a roof
+    if (hit.normal.y > 0.5) return world.findOpen(hit.point.x, hit.point.z, 1.5); // the street
+    return world.findOpen(hit.point.x, hit.point.z);                             // a wall: nearest open ground
+  };
+  const pickAt = (sx, sy) => {
+    ndc.set((sx / innerWidth) * 2 - 1, -(sy / innerHeight) * 2 + 1);
+    ray.setFromCamera(ndc, camera);
+    return world.raycast(ray.ray.origin, ray.ray.direction, stage.far * 1.5, 0, true);
+  };
+  const commit = () => {
+    if (!hover.spawn) { flash('nothing there', '#ff8a6b'); return; }
+    const p = hover.spawn;
+    const arr = [+p.x.toFixed(2), +p.y.toFixed(2), +p.z.toFixed(2)];
+    try { localStorage.setItem(PICK_KEY, JSON.stringify(arr)); } catch { /* ignore */ }
+    if (!(PICKED in stage.places)) {
+      stage.places = { [PICKED]: arr, ...stage.places };
+      places.unshift(PICKED);
+      placeCtl = placeCtl.options(places).onChange(onPlace);
+    } else stage.places[PICKED] = arr;
+    placeObj.place = PICKED; placeCtl.updateDisplay();
+    api.toggle(false);
+    onPlace(PICKED);
+    flash(p.y > 0.05 ? `spawn set on a roof, ${p.y.toFixed(0)} m up` : 'spawn set on the street', '#7dff9a');
+  };
+
+  el.addEventListener('mousemove', (e) => {
+    if (!api.on) return;
+    cursor.x = e.clientX; cursor.y = e.clientY; cursor.inside = true;
+    if (!cursor.drag) return;
+    const dx = e.clientX - cursor.lx, dy = e.clientY - cursor.ly;
+    cursor.lx = e.clientX; cursor.ly = e.clientY;
+    cursor.moved += Math.abs(dx) + Math.abs(dy);
+    if (cursor.drag === 1) { // drag the ground along
+      const mpp = 2 * height * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / innerHeight;
+      const c = Math.cos(yaw), s = Math.sin(yaw);
+      target.x += (-dx * c - dy * s) * mpp;
+      target.z += (dx * s - dy * c) * mpp;
+    } else { // rotate / tilt
+      yaw -= dx * 0.005;
+      tilt = THREE.MathUtils.clamp(tilt + dy * 0.004, 0, 1.2);
+    }
+  });
+  el.addEventListener('mouseleave', () => { cursor.inside = false; });
+  el.addEventListener('mousedown', (e) => {
+    if (!api.on) return;
+    cursor.drag = e.button === 0 ? 1 : 2; cursor.moved = 0; cursor.lx = e.clientX; cursor.ly = e.clientY;
+  });
+  addEventListener('mouseup', (e) => {
+    if (!api.on || !cursor.drag) return;
+    const click = cursor.drag === 1 && e.button === 0 && cursor.moved < 5;
+    cursor.drag = 0;
+    if (click) { hover.pt = pickAt(e.clientX, e.clientY); hover.spawn = hover.pt && spawnFor(hover.pt); commit(); }
+  });
+
+  const api = {
+    on: false,
+    toggle(on = !this.on) {
+      if (on === this.on) return;
+      this.on = on;
+      input.noLock = on;
+      hintEl.hidden = crossEl.hidden = !on;
+      for (const id of ['reticle', 'aimdist', 'stats', 'game', 'pov', 'help']) $(id).style.visibility = on ? 'hidden' : '';
+      hoverMk.visible = spawnMk.visible = false;
+      if (on) {
+        document.exitPointerLock?.();
+        target.set(SPAWN.x, 0, SPAWN.z);
+        yaw = camYaw; tilt = 0.25; height = 300;
+        savedFog = scene.fog; scene.fog = null;
+        aimMarker.visible = false; lockMarkers.forEach((m) => { m.visible = false; });
+        flash('map: click a spot to spawn there');
+      } else {
+        scene.fog = savedFog;
+        cursor.drag = 0;
+      }
+    },
+    update(inp, dt) {
+      if (inp.backPressed) { this.toggle(false); return; }
+      // pan: WASD / left stick, in screen directions, faster when high up
+      const sp = height * 1.2 * dt * (inp.sprint ? 3 : 1);
+      const c = Math.cos(yaw), s = Math.sin(yaw);
+      const mx = inp.move.x, my = inp.move.y;
+      target.x += (mx * c + my * s) * sp;
+      target.z += (-mx * s + my * c) * sp;
+      // zoom: wheel, Q / E, L2 / R2
+      let z = inp.wheel * 0.15;
+      if (inp.pad) z += (inp.trigVal[0] - inp.trigVal[1]) * dt * 1.5;
+      if (input.keys.has('KeyQ')) z += dt * 1.5;
+      if (input.keys.has('KeyE')) z -= dt * 1.5;
+      height = THREE.MathUtils.clamp(height * Math.exp(z), 25, stage.far * 0.5);
+      // rotate / tilt: right stick
+      yaw -= inp.look.x * 2.0 * dt;
+      tilt = THREE.MathUtils.clamp(tilt + inp.look.y * 1.2 * dt, 0, 1.2);
+      if (world.bounds) {
+        const [x0, z0, x1, z1] = world.bounds;
+        target.x = THREE.MathUtils.clamp(target.x, x0, x1);
+        target.z = THREE.MathUtils.clamp(target.z, z0, z1);
+      }
+
+      camera.position.set(target.x + Math.sin(yaw) * Math.sin(tilt) * height, height * Math.cos(tilt),
+        target.z + Math.cos(yaw) * Math.sin(tilt) * height);
+      camera.up.set(-Math.sin(yaw), 0, -Math.cos(yaw)); // screen-up = forward when looking straight down
+      camera.lookAt(target);
+      camera.up.set(0, 1, 0);
+      camera.fov += (60 - camera.fov) * (1 - Math.exp(-dt * 6));
+      camera.updateProjectionMatrix();
+      sun.position.copy(target).addScaledVector(SUN_DIR, 700);
+      sun.target.position.copy(target);
+
+      // hover: under the mouse when it's over the canvas, else the centre cross (gamepad)
+      const useMouse = cursor.inside && !inp.pad;
+      crossEl.hidden = useMouse;
+      hover.pt = useMouse ? pickAt(cursor.x, cursor.y) : pickAt(innerWidth / 2, innerHeight / 2);
+      hover.spawn = hover.pt && spawnFor(hover.pt);
+      hoverMk.visible = !!hover.spawn;
+      if (hover.spawn) placeMk(hoverMk, hover.spawn);
+      spawnMk.visible = true; placeMk(spawnMk, SPAWN);
+      if (inp.okPressed) commit();
+
+      const where = hover.spawn ? (hover.spawn.y > 0.05 ? `roof · ${hover.spawn.y.toFixed(0)} m` : 'street') : '—';
+      hintEl.innerHTML = `<b>SPAWN PICKER</b>   <span class="a">${where}</span>\n` +
+        `<span class="lbl">click / ✕ / Enter  set spawn here\n` +
+        `drag / WASD        pan   (Ctrl / L3 faster)\n` +
+        `wheel · Q/E        zoom  (L2 / R2)\n` +
+        `right-drag         rotate · tilt (R-stick)\n` +
+        `P / Esc / ○        back to the game</span>`;
+    },
+  };
+  return api;
+})();
+
 // ---------------------------------------------------------------- loop
 const STEP = 1 / 120;
 let acc = 0, last = performance.now();
@@ -315,6 +487,16 @@ function frame(now) {
     if (inp.downPressed) stageMenu.move(1);
     if (inp.okPressed) stageMenu.choose();
     if (inp.backPressed) stageMenu.toggle(false);
+    renderer.shadowMap.needsUpdate = true;
+    renderer.render(scene, camera);
+    return;
+  }
+
+  // aerial spawn picker: pauses the game while open
+  if (inp.mapPressed) aerial.toggle();
+  if (aerial.on) {
+    aerial.update(inp, rawDt);
+    if (flashTimer > 0 && (flashTimer -= rawDt) <= 0) flashEl.classList.remove('show');
     renderer.shadowMap.needsUpdate = true;
     renderer.render(scene, camera);
     return;

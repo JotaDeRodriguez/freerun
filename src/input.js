@@ -3,6 +3,7 @@
 // Pad:   L-stick move / legs (click L3 to sprint) · R-stick camera · L2/R2 ropes (hold)
 //        Triangle climb · Cross jump (ground) / slide down (rope) · R1 climb boost
 //        L1 slow-mo · R3 POV view · Options respawn · Share toggles help · touchpad / PS stage menu (D-pad, ✕, ○)
+//        D-pad left aerial spawn picker
 // KB/M:  WASD move / legs · mouse look (click to lock) · LMB/RMB ropes
 //        E climb · Space jump / slide down · C climb boost · Ctrl sprint · Shift slow-mo · R respawn · H help
 
@@ -23,6 +24,8 @@ export class Input {
     this.trig = [false, false];
     this.prev = {};
     this.padName = '';
+    this.noLock = false; // map mode: free cursor, no pointer lock
+    this.wheel = 0;
 
     window.addEventListener('keydown', (e) => {
       this.keys.add(e.code);
@@ -30,7 +33,8 @@ export class Input {
     });
     window.addEventListener('keyup', (e) => this.keys.delete(e.code));
     window.addEventListener('blur', () => { this.keys.clear(); this.mouse = [false, false, false]; });
-    el.addEventListener('click', () => { if (!this.locked) el.requestPointerLock?.(); });
+    el.addEventListener('click', () => { if (!this.locked && !this.noLock) el.requestPointerLock?.(); });
+    el.addEventListener('wheel', (e) => { this.wheel += Math.sign(e.deltaY); e.preventDefault(); }, { passive: false });
     document.addEventListener('pointerlockchange', () => {
       this.locked = document.pointerLockElement === el;
       if (!this.locked) this.mouse = [false, false, false];
@@ -62,7 +66,9 @@ export class Input {
       rope: [false, false], climbUp: 0, jumpHeld: false,
       slowmo: false, respawn: false, help: false, sprint: false, boost: false, pad: false,
       menu: false, up: false, down: false, ok: false, back: false, trigVal: [0, 0],
+      map: false, wheel: this.wheel,
     };
+    this.wheel = 0;
     this.mdx = this.mdy = 0;
 
     const pad = this._pad();
@@ -95,6 +101,7 @@ export class Input {
       st.pov = press(11);    // R3
       st.menu = press(17) || press(16); // touchpad click / PS
       st.up = press(12); st.down = press(13); st.ok = press(0); st.back = press(1);
+      st.map = press(14); // D-pad left: aerial spawn picker
     }
 
     // keyboard / mouse (additive)
@@ -120,6 +127,7 @@ export class Input {
     st.boost = st.boost || k.has('KeyC');
     st.pov = st.pov || k.has('KeyV');
     st.menu = st.menu || k.has('KeyM');
+    st.map = st.map || k.has('KeyP');
     st.up = st.up || k.has('ArrowUp'); st.down = st.down || k.has('ArrowDown');
     st.ok = st.ok || k.has('Enter'); st.back = st.back || k.has('Escape') || k.has('Backspace');
 
@@ -136,6 +144,7 @@ export class Input {
     st.sprintPressed = edge('sprint', st.sprint);
     st.menuPressed = edge('menu', st.menu);
     st.povPressed = edge('pov', !!st.pov);
+    st.mapPressed = edge('map', st.map);
     st.upPressed = edge('up', st.up); st.downPressed = edge('down', st.down);
     st.okPressed = edge('ok', st.ok); st.backPressed = edge('back', st.back);
     return st;
