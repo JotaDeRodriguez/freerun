@@ -3,3 +3,9 @@ dist/
 recordings/
 *.log
 data/raw/
+
+admin/*
+assets-src/
+art/
+male-base-full-rig/
+male-base-full-rig.zip

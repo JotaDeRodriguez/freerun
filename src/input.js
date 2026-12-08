@@ -2,7 +2,7 @@
 //
 // Pad:   L-stick move / legs (click L3 to sprint) · R-stick camera · L2/R2 ropes (hold)
 //        Triangle climb · Cross jump (ground) / slide down (rope) · R1 climb boost
-//        L1 slow-mo · R3 POV view · Options respawn · Share toggles help · touchpad / PS stage menu (D-pad, ✕, ○)
+//        L1 free aim (hold: L-stick / R-stick aim the left / right web in a cone each) · R3 POV view · Options respawn · Share toggles help · touchpad / PS stage menu (D-pad, ✕, ○)
 //        D-pad left aerial spawn picker
 // KB/M:  WASD move / legs · mouse look (click to lock) · LMB/RMB ropes
 //        E climb · Space jump / slide down · C climb boost · Ctrl sprint · Shift slow-mo · R respawn · H help
@@ -66,7 +66,7 @@ export class Input {
       rope: [false, false], climbUp: 0, jumpHeld: false,
       slowmo: false, respawn: false, help: false, sprint: false, boost: false, pad: false,
       menu: false, up: false, down: false, ok: false, back: false, trigVal: [0, 0],
-      map: false, wheel: this.wheel,
+      map: false, wheel: this.wheel, freeAim: false, aimStick: [{ x: 0, y: 0 }, { x: 0, y: 0 }],
     };
     this.wheel = 0;
     this.mdx = this.mdy = 0;
@@ -93,7 +93,8 @@ export class Input {
       }
       st.climbUp = press(3) ? 1 : 0;
       st.jumpHeld = press(0);
-      st.slowmo = press(4);
+      st.freeAim = press(4); // L1
+      st.aimStick = [{ x: lx, y: ly }, { x: rx, y: ry }];
       st.respawn = press(9);
       st.help = press(8);
       st.sprint = press(10); // L3

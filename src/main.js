@@ -3,7 +3,7 @@ import { GUI } from 'three/addons/libs/lil-gui.module.min.js';
 import { World } from './world.js';
 import { Body, DEFAULTS, A, N } from './physics.js';
 import { Input } from './input.js';
-import { CharacterView } from './character.js';
+import { CharacterView } from './anim/view.js';
 import { STAGES } from './stages.js';
 import { Game } from './game.js';
 
@@ -94,7 +94,7 @@ const spawnAt = (name) => {
 const SPAWN = spawnAt(place);
 const SPAWN_YAW = Math.PI; // facing -z (Manhattan: uptown; training: down the courses)
 body.reset(SPAWN, SPAWN_YAW);
-const view = new CharacterView(scene, world);
+const view = new CharacterView(scene, world, params.legLen);
 const input = new Input(renderer.domElement);
 
 // aim marker
@@ -104,6 +104,16 @@ const aimMarker = new THREE.Mesh(
 );
 aimMarker.renderOrder = 10;
 scene.add(aimMarker);
+// free-aim markers, one per hand (L1)
+const handMarkers = [0, 1].map(() => {
+  const m = new THREE.Mesh(
+    new THREE.RingGeometry(0.18, 0.3, 24),
+    new THREE.MeshBasicMaterial({ color: '#7dff9a', transparent: true, opacity: 0.9, side: THREE.DoubleSide, depthTest: false })
+  );
+  m.renderOrder = 10; m.visible = false;
+  scene.add(m);
+  return m;
+});
 // lock-on rings: where a web in flight will grab (fixed when the trigger was pulled)
 const lockMarkers = [0, 1].map(() => {
   const m = new THREE.Mesh(
@@ -171,7 +181,12 @@ const respawnSoon = () => { saveParams(); respawn(); };
   f.add(params, 'climbBoost', 1, 8, 0.5).name('R1 climb boost ×');
   f.add(params, 'descendSpeed', 0, 20, 0.1).name('slide m/s');
   f.add(params, 'ropeCompliance', 0, 0.0005, 0.000001).name('stretch m/N');
+  f.add(params, 'ropeHandSpread', 0, 0.3, 0.01).name('two-rope hand spread m');
   f.add(params, 'ropeWraps').name('wrap around buildings');
+  f.add(params, 'freeAimCone', 5, 80, 1).name('L1 free-aim cone °');
+  f.add(params, 'freeAimSpread', 0, 40, 1).name('L1 cone spread °');
+  f.add(params, 'freeAimCurve', 1, 3, 0.1).name('L1 aim response curve');
+  f.add(params, 'freeAimBulletTime').name('L1 bullet time');
 }
 {
   const f = gui.addFolder('Ground');
@@ -284,7 +299,29 @@ let camYaw = 0, camPitch = 0.22;
 const CAM_DIST = 6.5, SHOULDER = 0.7;
 const camPivot = new THREE.Vector3().copy(SPAWN).setY(SPAWN.y + 1.6);
 const camFwd = new THREE.Vector3(), camRight = new THREE.Vector3();
-const aim = { valid: false, hit: null, dist: 0 };
+const aimC = { valid: false, hit: null, dist: 0 }, aim = aimC;
+const handAim = [0, 1].map(() => ({ valid: false, hit: null, dist: 0 }));
+let freeAim = false;
+const aimSm = [{ x: 0, y: 0 }, { x: 0, y: 0 }]; // smoothed, curved free-aim sticks
+const conesEl = $('cones'), conePolys = [...conesEl.querySelectorAll('polygon')], hrets = [$('hret0'), $('hret1')];
+const faC = new THREE.Vector3(), faR = new THREE.Vector3(), faD = new THREE.Vector3(), faP = new THREE.Vector3();
+// L1 free aim: a stick deflection picks a direction in its hand's cone (camera space,
+// cone centred `spread` to that side of the view; full tilt = the cone's edge)
+function freeAimDir(h, sx, sy, out) {
+  const off = THREE.MathUtils.degToRad(params.freeAimSpread) * (h ? 1 : -1);
+  faC.set(Math.sin(off), 0, -Math.cos(off));
+  faR.set(Math.cos(off), 0, Math.sin(off));
+  const m = Math.min(1, Math.hypot(sx, sy));
+  const th = m * THREE.MathUtils.degToRad(params.freeAimCone);
+  out.copy(faC).multiplyScalar(Math.cos(th));
+  if (m > 1e-4) out.addScaledVector(faR, Math.sin(th) * sx / m).add(faD.set(0, -Math.sin(th) * sy / m, 0));
+  return out.applyQuaternion(camera.quaternion);
+}
+function toScreen(dir) { // world direction → CSS px (null if behind the camera)
+  faP.copy(camera.position).addScaledVector(dir, 10).project(camera);
+  if (faP.z > 1) return null;
+  return [(faP.x + 1) / 2 * innerWidth, (1 - faP.y) / 2 * innerHeight];
+}
 
 function respawn() {
   body.reset(SPAWN, SPAWN_YAW);
@@ -398,6 +435,7 @@ const aerial = (() => {
         yaw = camYaw; tilt = 0.25; height = 300;
         savedFog = scene.fog; scene.fog = null;
         aimMarker.visible = false; lockMarkers.forEach((m) => { m.visible = false; });
+        handMarkers.forEach((m) => { m.visible = false; }); conesEl.style.display = "none"; hrets.forEach((e) => { e.hidden = true; });
         flash('map: click a spot to spawn there');
       } else {
         scene.fog = savedFog;
@@ -503,16 +541,19 @@ function frame(now) {
   }
 
   // camera orbit (real time, unaffected by slow-mo)
-  camYaw -= inp.look.x * 2.9 * rawDt + inp.mouse.dx * 0.0022;
-  camPitch += inp.look.y * 2.0 * rawDt + inp.mouse.dy * 0.0022;
+  // L1 free aim: both sticks aim the webs instead (camera and legs hold still)
+  freeAim = inp.pad && inp.freeAim;
+  const lookX = freeAim ? 0 : inp.look.x, lookY = freeAim ? 0 : inp.look.y;
+  camYaw -= lookX * 2.9 * rawDt + inp.mouse.dx * 0.0022;
+  camPitch += lookY * 2.0 * rawDt + inp.mouse.dy * 0.0022;
   camPitch = THREE.MathUtils.clamp(camPitch, -0.9, 1.35);
   camFwd.set(-Math.sin(camYaw), 0, -Math.cos(camYaw));
   camRight.set(Math.cos(camYaw), 0, -Math.sin(camYaw));
 
   // controls → body
   const mv = body.ctrl.move.set(0, 0, 0)
-    .addScaledVector(camRight, inp.move.x)
-    .addScaledVector(camFwd, -inp.move.y);
+    .addScaledVector(camRight, freeAim ? 0 : inp.move.x)
+    .addScaledVector(camFwd, freeAim ? 0 : -inp.move.y);
   if (mv.lengthSq() > 1) mv.normalize();
   // L3 / Ctrl: sprint until the stick is let go
   if (inp.sprintPressed && mv.lengthSq() > 0.09) sprinting = true;
@@ -532,18 +573,19 @@ function frame(now) {
   body.ctrl.toggleL = body.chute ? inp.trigVal[0] : 0;
   body.ctrl.toggleR = body.chute ? inp.trigVal[1] : 0;
   // raw stick for wingsuit steering: x = bank right, y = push forward (dive)
-  body.ctrl.stickX = inp.move.x; body.ctrl.stickY = -inp.move.y;
+  body.ctrl.stickX = freeAim ? 0 : inp.move.x; body.ctrl.stickY = freeAim ? 0 : -inp.move.y;
   // Auto-climb: holding a rope reels you in (still power-limited by the arms).
   // Triangle holds the current length, Cross rappels down.
   const rappel = inp.jumpHeld && body.anyRope && !body.groundContact && !inp.jumpPressed;
   let climb;
   if (params.autoClimb) climb = rappel ? -1 : inp.climbUp ? 0 : 1;
-  else climb = inp.climbUp - (rappel ? 1 : 0);
+  else climb = (inp.climbUp || inp.boost ? 1 : 0) - (rappel ? 1 : 0); // R1 alone zips up (boosted)
   body.ctrl.climb = climb;
   body.ctrl.boost = inp.boost; // R1: climb ×4
 
   for (let h = 0; h < 2; h++) {
     if (inp.ropePressed[h] && !body.chute) { // with the parachute out the triggers are its lines
+      const aim = freeAim ? handAim[h] : aimC;
       if (!aim.valid) flash(aim.hit ? `out of range (${aim.dist.toFixed(0)} m)` : 'nothing to hit', '#ff8a6b');
       else if (world.segmentBlocked(body.x[A], aim.hit.point)) flash('no line of sight from hand', '#ff8a6b'); // can't shoot through a wall
       else if (params.ropeSpeed > 0) { // the web flies out; it grabs when it gets there
@@ -561,7 +603,7 @@ function frame(now) {
   if (inp.respawnPressed) respawn();
 
   // physics, fixed step
-  const ts = params.timeScale * (inp.slowmo ? 0.25 : 1);
+  const ts = params.timeScale * (inp.slowmo || (freeAim && params.freeAimBulletTime) ? 0.25 : 1);
   acc += rawDt * ts;
   let steps = 0;
   hits.crash = -1;
@@ -618,13 +660,46 @@ function frame(now) {
     aim.valid = aim.dist <= params.ropeRange;
   }
   reticle.className = 'hud ' + (aim.valid ? 'ok' : hit ? 'far' : '');
-  aimDist.textContent = hit ? `${aim.dist.toFixed(1)} m` : '';
-  aimMarker.visible = aim.valid;
+  aimDist.textContent = hit && !freeAim ? `${aim.dist.toFixed(1)} m` : '';
+  reticle.style.visibility = freeAim ? 'hidden' : '';
+  aimMarker.visible = aim.valid && !freeAim;
   if (aim.valid) {
     aimMarker.position.copy(hit.point).addScaledVector(hit.normal, 0.03);
     aimMarker.lookAt(tmpB.copy(aimMarker.position).add(hit.normal));
     const s = Math.max(1, camera.position.distanceTo(hit.point) / 15);
     aimMarker.scale.setScalar(s);
+  }
+  // L1 free aim: a reticle and a cone per hand
+  conesEl.style.display = freeAim ? "" : "none";
+  for (let h = 0; h < 2; h++) {
+    const ha = handAim[h], el = hrets[h], mk = handMarkers[h];
+    el.hidden = !freeAim; mk.visible = false; ha.valid = false; ha.hit = null;
+    if (!freeAim) { aimSm[h].x = aimSm[h].y = 0; continue; }
+    const pts = [];
+    for (let i = 0; i < 40; i++) {
+      const a = i / 40 * Math.PI * 2;
+      const p = toScreen(freeAimDir(h, Math.cos(a), Math.sin(a), tmpA));
+      if (p) pts.push(p.map((v) => v.toFixed(1)).join(','));
+    }
+    conePolys[h].setAttribute('points', pts.join(' '));
+    const sk = inp.aimStick[h], sm = aimSm[h];
+    const m = Math.hypot(sk.x, sk.y), g = m > 1e-4 ? Math.pow(Math.min(1, m), params.freeAimCurve) / m : 0;
+    const k = 1 - Math.exp(-rawDt * 14);           // light smoothing takes the jitter out
+    sm.x += (sk.x * g - sm.x) * k; sm.y += (sk.y * g - sm.y) * k;
+    const d = freeAimDir(h, sm.x, sm.y, tmpA.clone());
+    const hh = world.raycast(camera.position, d, 600, dist + 0.5, true);
+    ha.hit = hh;
+    if (hh) { ha.dist = body.x[A].distanceTo(hh.point); ha.valid = ha.dist <= params.ropeRange; }
+    const sp = toScreen(d);
+    if (sp) { el.style.left = `${sp[0]}px`; el.style.top = `${sp[1]}px`; } else el.hidden = true;
+    el.className = 'hud hret ' + (ha.valid ? 'ok' : hh ? 'far' : '');
+    el.firstChild.textContent = hh ? `${ha.dist.toFixed(0)} m` : '';
+    if (ha.valid) {
+      mk.visible = true;
+      mk.position.copy(hh.point).addScaledVector(hh.normal, 0.03);
+      mk.lookAt(tmpB.copy(mk.position).add(hh.normal));
+      mk.scale.setScalar(Math.max(1, camera.position.distanceTo(hh.point) / 15));
+    }
   }
   for (let h = 0; h < 2; h++) { // locked targets of webs still flying
     const sh = shots[h], lm = lockMarkers[h];
@@ -701,6 +776,7 @@ function renderPov() {
   const x = innerWidth - w - 12, y = 26;               // above the credit line
   povEl.style.cssText = `right:12px;bottom:${y}px;width:${w}px;height:${h}px`;
   aimMarker.visible = false;                          // the reticle marker is a 3rd-person aid
+  handMarkers.forEach((m) => { m.visible = false; });
   renderer.setScissorTest(true);
   renderer.setViewport(x, y, w, h);
   renderer.setScissor(x, y, w, h);

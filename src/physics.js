@@ -85,12 +85,19 @@ export const DEFAULTS = {
   ropeRange: 90,         // m, max shot distance from hands
   ropeSpeed: 120,        // m/s the web flies at before it grabs (0 = instant)
   ropeCompliance: 1e-5,  // m/N (XPBD), 0 = inextensible
+  ropeHandSpread: 0.12,  // m, each hand's offset from the hand point (left rope in the left hand):
+                         // with two ropes their pulls at separate hands twist the torso to face
+                         // between them, so the webs don't end up crossed (0 = off)
   climbPower: 4000,      // W per rope: each held rope is reeled with its own power budget (superhuman; ~600 is an athlete)
   climbMaxSpeed: 8,      // m/s with one rope; both ropes held → each hand on its own rope, twice as fast
   climbBoost: 4,         // R1 multiplies arm power and climb speed cap (so both ropes + R1 = 8×)
   descendSpeed: 5,       // m/s (paying out rope dissipates energy, no power cost)
   minRopeLen: 1.2,
   ropeWraps: true,       // rope bends around building edges (frictionless)
+  freeAimCone: 22,       // deg, half-angle each stick sweeps in L1 free aim
+  freeAimCurve: 1.8,     // stick response exponent (>1 = finer near the centre)
+  freeAimSpread: 10,     // deg, the left / right cones are centred this far either side of the view
+  freeAimBulletTime: false, // time slows while L1 free aim is held
 
   // ground
   friction: 0.9,
@@ -162,6 +169,7 @@ export class Body {
     this.cons = [];
     this.contacts = Array.from({ length: N }, () => ({ active: false, n: V(), depth: 0 }));
     this.ropes = [null, null];
+    this._ropeTau = V(); this._ropeO = V(); this._ropeU = V(); this._ropeTmp = V(); this._ropeAx = V();
     this.groundContact = false;
     this.coyote = 0;
     this.jumpRequest = false;
@@ -433,6 +441,7 @@ export class Body {
     }
     this._hipMotor(target, h);
     this._shoulderMotor(down, fwd, stand, h);
+    this._ropeHands(right);
     this._legSpring(h, stand);
 
     if (stand > 0) this._groundBalance(down, fwd, stand, Math.max(smoothstep(0, 0.15, this.catchT), this.rollT > 0 ? 1 : 0));
@@ -688,6 +697,53 @@ export class Body {
   // Climb (shorten) is limited by arm power; paying out is free (dissipative).
   // Each rope is reeled by its own power budget (rate <= P / that rope's tension),
   // so with both ropes held the load splits and you climb about twice as fast.
+  // Both ropes are tied to the one hand point A, but each is held in its own hand
+  // (rope 0 = left, at +right — right = up × fwd is the body's left — rope 1 = right).
+  // Moving each rope's pull from A out to its hand adds the moment o × F about the
+  // torso: same net force, plus the twist that turns you to face between two ropes.
+  _ropeHands(right) {
+    const r0 = this.ropes[0], r1 = this.ropes[1], g = this.p.ropeHandSpread;
+    if (!r0 || !r1 || !(g > 0)) return;
+    const tau = this._ropeTau.set(0, 0, 0), o = this._ropeO, u = this._ropeU, ax = this._ropeAx.set(0, 0, 0);
+    for (let k = 0; k < 2; k++) {
+      const r = this.ropes[k];
+      u.subVectors(Body.pivot(r), this.x[A]);
+      const len = u.length();
+      if (len < 1e-6 || r.tension <= 0) continue;
+      u.multiplyScalar(r.tension / len);                 // the rope's pull on the hand
+      o.copy(right).multiplyScalar(k === 0 ? g : -g);    // that hand, from A
+      tau.add(this._ropeTmp.crossVectors(o, u));
+      ax.add(u);
+    }
+    // the arms and grip damp that twist (else the torso just rocks about the ropes):
+    // a damper about the ropes' pull axis, near critical for the twist's stiffness
+    const T = ax.length();
+    if (T > 1) {
+      ax.divideScalar(T);
+      const w = this._omegaT.dot(ax);                       // twist rate about the ropes
+      const I = 1 / Math.max(1e-6, this._ropeTmp.copy(ax).applyMatrix3(this._Iinv).dot(ax));
+      const K = T * g;                                       // twist stiffness (N·m/rad), roughly
+      tau.addScaledVector(ax, -2 * Math.sqrt(K * I) * w);
+      // The hands' pulls alone twist like sin(angle): nothing near 180°, which is exactly
+      // the crossed-arms hang (left rope to the right). Crossed arms strain to unwind:
+      // top the twist up so it grows with the angle itself (K·angle instead of K·sin).
+      const t = this._ropeTmp.set(0, 0, 0);
+      for (let k = 0; k < 2; k++) {
+        const r = this.ropes[k];
+        u.subVectors(Body.pivot(r), this.x[A]);
+        if (u.lengthSq() > 1e-12) t.addScaledVector(u.normalize(), k === 0 ? 1 : -1); // where the left hand wants to be
+      }
+      t.addScaledVector(ax, -t.dot(ax));
+      o.copy(right).addScaledVector(ax, -right.dot(ax));
+      if (t.lengthSq() > 1e-4 && o.lengthSq() > 1e-4) {
+        t.normalize(); o.normalize();
+        const phi = Math.atan2(u.crossVectors(o, t).dot(ax), o.dot(t)); // left side → left rope
+        tau.addScaledVector(ax, K * (phi - Math.sin(phi)));
+      }
+    }
+    this._applyTorsoTorque(tau);
+  }
+
   _ropeControl(h) {
     const p = this.p;
     let count = 0;
