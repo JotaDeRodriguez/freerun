@@ -492,7 +492,7 @@ export class Locomotion {
 
     // ---- gait signals
     const psiL = frac(this.phase), psiR = frac(this.phase + 0.5), beta = this.beta;
-    const gL = Math.cos(TAU * psiL), gR = Math.cos(TAU * psiR);          // leg forwardness (1 = just landed, ahead)
+    const gL = Math.cos(TAU * psiL);                                       // left leg forwardness (1 = just landed, ahead)
     const stanceL = Math.cos(TAU * (psiL - beta / 2));                     // 1 = mid-stance on the left
     const walkAmp = gw * smooth(0.15, 1.1, this.speed);
     let bob = 0;

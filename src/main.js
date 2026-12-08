@@ -738,6 +738,13 @@ function frame(now) {
     const wr = r.wraps.length ? `  <span class="a">↻${r.wraps.length}</span> <span class="lbl">free ${(r.length - r.fixed).toFixed(1)}</span>` : '';
     return `${r.length.toFixed(1).padStart(5)} m  ${(r.tension / (body.totalMass * params.gravity || 1)).toFixed(2)} g${wr}`;
   };
+  const planHud = (p) => {
+    if (!p) return `<span class="lbl">—</span>`;
+    const pr = p.pred || {};
+    const tl = Number.isFinite(pr.tLand) ? `${pr.tLand.toFixed(2)} s` : '∞';
+    const pu = pr.pump || 0;
+    return `<span class="a">${p.shape || '?'}</span> ${(p.k || 0).toFixed(2)}  <span class="lbl">pump</span> ${pu >= 0 ? '+' : ''}${pu.toFixed(2)}  <span class="lbl">land</span> ${tl}`;
+  };
   hudStats.innerHTML =
     `<span class="big">${st.speed.toFixed(1)}</span> m/s  <span class="lbl">(${(st.speed * 3.6).toFixed(0)} km/h · peak ${peakSpeed.toFixed(1)})</span>\n` +
     `<span class="lbl">altitude</span>   ${com.y.toFixed(1)} m${body.groundContact ? '  <span class="a">grounded</span>' : ''}${sprinting ? '  <span class="a">sprint</span>' : ''}${body.wing ? '  <span class="a">wingsuit</span>' : ''}${body.chute ? '  <span class="a">parachute</span>' : ''}${body.curl ? '  <span class="a">curled</span>' : ''}${body.rollT > 0 ? '  <span class="a">roll</span>' : ''}${body.stunT > 0 ? '  <span class="a">heavy landing</span>' : ''}\n` +
@@ -746,6 +753,7 @@ function frame(now) {
     `<span class="lbl">hip power</span>  ${body.hipPower.toFixed(0).padStart(5)} W   <span class="lbl">arms</span> ${body.armPower.toFixed(0).padStart(4)} W\n` +
     `<span class="lbl">rope L</span>    ${rope(0)}\n` +
     `<span class="lbl">rope R</span>    ${rope(1)}\n` +
+    `<span class="lbl">plan</span>       ${planHud(body.plan)}\n` +
     `<span class="lbl">|P| ${st.P.length().toFixed(1)}  |L| ${st.L.length().toFixed(2)}  ${fpsAvg.toFixed(0)} fps${ts < 1 ? `  ×${ts.toFixed(2)}` : ''}</span>`;
 
   if (flashTimer > 0) {

@@ -1,0 +1,11 @@
+{
+  "source_objects": 895,
+  "armor_draws": 10,
+  "game_meshes": 11,
+  "triangles": 158636,
+  "sockets": 28,
+  "bytes": 6634912,
+  "original_skeleton_preserved": true,
+  "sole_offset": 0.027,
+  "asset": "C:\\Users\\Juan\\Documents\\vscode_projects\\freerun\\public\\models\\freerun-exo.glb"
+}

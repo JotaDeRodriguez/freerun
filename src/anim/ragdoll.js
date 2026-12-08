@@ -23,8 +23,12 @@
 //   * Muscles: per joint an XPBD angular drive toward the target pose's joint
 //       rotation, with a stiffness given as a natural frequency (ω = wMax·tone) of
 //       the whole distal chain about the joint (boost = I_subtree,joint / I_child,com),
-//       plus damping of the joint's relative angular velocity (ζ ≈ 0.8, plus a little
-//       passive damping). tone 0 = only passive damping: genuinely limp.
+//       plus damping of the joint's relative angular velocity, applied to the WHOLE
+//       distal chain as a rigid turn about the joint (a damper on the child body alone
+//       hardly slows a heavy limb's swing: the joint hands the motion back to it). ζ goes
+//       from just under critical (relaxed) to overdamped (braced, tone 1), plus a little
+//       passive damping; tone is smoothed (no sudden stiffness steps). tone 0 = only
+//       passive damping: genuinely limp.
 //   * Torso: the pelvis follows opts.torso (kinematic, interpolated over the
 //       substeps). The target pose is first rotated so that ITS torso line
 //       (pelvis → neck, chest forward) matches the physics torso frame; the chest
@@ -54,8 +58,11 @@ export const RAGDOLL_DEFAULTS = {
   gravity: 9.81,
   maxSubstep: 1 / 240, // s
   maxSubsteps: 8,
-  wMax: 24,            // rad/s muscle natural frequency at tone 1
-  zeta: 0.8,           // muscle damping ratio
+  wMax: 30,            // rad/s muscle natural frequency at tone 1
+  zeta: 0.95,          // muscle damping ratio at tone 0 …
+  zetaBraced: 1.25,    // … rising to this at tone 1 (a braced shape settles, never rings)
+  toneUp: 12,          // 1/s tone smoothing when tensing …
+  toneDown: 6,         // 1/s … and when relaxing
   passiveDamp: 1.6,    // 1/s passive joint damping (tone 0)
   spineW: [22, 40],    // rad/s chest drive (tone.spine 0 → 1): the physics torso is the truth
   spineCap: 0.3,       // rad, max chest deviation from the target spine
@@ -368,18 +375,25 @@ export class Ragdoll {
     for (const j of this.joints) {
       const jp = R[j.c.main];
       let Isub = 0;
+      j.sub = [];
       const visit = (body) => {
         Isub += body.Iperp + body.m * geo[body.name].com.distanceToSquared(jp);
+        j.sub.push(body);
         for (const k of this.joints) if (k.p === body) visit(k.c);
       };
       visit(j.c);
       j.boost = Isub / j.c.Iperp;
     }
+    this._tone = { legs: 0.3, arms: 0.3, spine: 0.3, head: 0.3 }; this._toneOn = false;
     this.jHand = SIDES.map((s) => this.joints.find((j) => j.c.name === 'hand_' + s));
-    this.gripL = SIDES.map((s) => toLocal(this.B['hand_' + s], this['grip_' + s]));
+    this.ropeBodies = SIDES.map((s) => this.B[(rig.exo ? 'lowerarm_' : 'hand_') + s]);
+    if (rig.exo) for (const s of SIDES) this['grip_' + s].copy(rig.exo.restOutlet[s]);
+    this.gripL = SIDES.map((s, i) => toLocal(this.ropeBodies[i], this['grip_' + s]));
     this.ankleL = SIDES.map((s) => this.B['foot_' + s].com.clone().negate());
     this.shoulderJ = SIDES.map((s) => this.joints.find((j) => j.c.name === 'upperarm_' + s));
-    this.reach = SIDES.map((s) => rig.len['upperarm_' + s] + rig.len['lowerarm_' + s] + this['grip_' + s].distanceTo(R['hand_' + s]));
+    this.reach = SIDES.map((s) => rig.exo
+      ? rig.len['upperarm_' + s] + this['grip_' + s].distanceTo(R['lowerarm_' + s])
+      : rig.len['upperarm_' + s] + rig.len['lowerarm_' + s] + this['grip_' + s].distanceTo(R['hand_' + s]));
 
     // ---- self-collision pairs (shape index lists)
     const pairs = [];
@@ -461,7 +475,7 @@ export class Ragdoll {
     this._lastT.copy(pose.pos);
     this._vT.subVectors(pose.pos, prevPose.pos).divideScalar(dt);
     this._aT.set(0, 0, 0); this._lift.set(0, 0, 0); this._kappa = this.P.dragK;
-    this._ready = true;
+    this._ready = true; this._toneOn = false;
     this.pose.copy(pose); rig.fk(this.pose);
   }
 
@@ -503,15 +517,21 @@ export class Ragdoll {
     }
     const kap = (opts.drag != null ? opts.drag : this._kappa) * (1 + P.dragExtra);
 
-    // ---- muscle stiffness per joint
-    const tone = opts.tone || NO_TONE;
-    for (const j of this.joints) {
-      const tv = tone[j.group];
+    // ---- muscle stiffness per joint (tone smoothed per group)
+    const tone = opts.tone || NO_TONE, ts = this._tone;
+    for (const g in ts) {
+      const tv = tone[g];
       const t = Math.min(1, Math.max(0, tv != null && tv === tv ? tv : 0.3));
+      if (!this._toneOn) ts[g] = t;
+      else ts[g] += (t - ts[g]) * (1 - Math.exp(-dt * (t > ts[g] ? P.toneUp : P.toneDown)));
+    }
+    this._toneOn = true;
+    for (const j of this.joints) {
+      const t = ts[j.group];
       if (j.group === 'spine') { j.w = P.spineW[0] + (P.spineW[1] - P.spineW[0]) * t; j.cap = P.spineCap; }
       else if (j.group === 'head') { j.w = Math.max(P.neckW0, P.wMax * t); j.cap = 0; }
       else { j.w = P.wMax * t; j.cap = 0; }
-      j.damp = P.passiveDamp + 2 * P.zeta * j.w;
+      j.damp = P.passiveDamp + 2 * (P.zeta + (P.zetaBraced - P.zeta) * t) * j.w;
     }
 
     // ---- pins
@@ -622,7 +642,7 @@ export class Ragdoll {
 
     // ---- rope hands (hard) and feet (soft)
     for (let i = 0; i < 2; i++) {
-      const hand = bodies[i === 0 ? 5 : 11];
+      const hand = this.ropeBodies[i];
       if (this._pinOn[i]) {
         // clamp the pin to the arm's reach from the shoulder joint
         const sj = this.shoulderJ[i];
@@ -656,18 +676,21 @@ export class Ragdoll {
       const sg = e.w < 0 ? -2 * ih : 2 * ih;
       b.w.set(e.x * sg, e.y * sg, e.z * sg);
     }
-    // joint damping (relative angular velocity)
+    // joint damping: the relative angular velocity of the child is taken out of the
+    // whole distal chain as a rigid turn about the joint (Δω, Δv = Δω × r), so it slows
+    // the limb's swing and not just the child's spin about its own centre. (Parents run
+    // first; a chain turned rigidly keeps the relative velocities of its inner joints.)
     for (const j of this.joints) {
       const p = j.p, c = j.c;
-      const wr = _v1.subVectors(c.w, p.w), wl = wr.length();
-      if (wl < 1e-6) continue;
-      const fr = Math.min(0.5, (1 - Math.exp(-j.damp * h)) * j.boost);
-      _n.copy(wr).divideScalar(wl);
-      const w = (c.kin ? 0 : _n.dot(invI(c, _n, _ia))) + (p.kin ? 0 : _n.dot(invI(p, _n, _ia)));
-      if (w < 1e-12) continue;
-      const lam = wl * fr / w;
-      if (!c.kin) c.w.addScaledVector(invI(c, _n, _ib), -lam);
-      if (!p.kin) p.w.addScaledVector(invI(p, _n, _ib), lam);
+      const wr = _v1.subVectors(c.w, p.w);
+      if (wr.lengthSq() < 1e-12) continue;
+      const dw = wr.multiplyScalar(-(1 - Math.exp(-j.damp * h)));
+      const piv = _v2.copy(j.ap).applyQuaternion(p.q).add(p.x);
+      for (let k = 0; k < j.sub.length; k++) {
+        const b = j.sub[k];
+        b.w.add(dw);
+        b.v.add(_v3.crossVectors(dw, _v4.subVectors(b.x, piv)));
+      }
     }
     // safety clamps; bodies touching the world lose a little energy (rolling
     // resistance / soft tissue) so a body at rest settles instead of jittering

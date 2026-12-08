@@ -15,12 +15,12 @@ for (const sd of SIDES) {
 }
 
 export const GEAR_TUNING = {
-  ROPE_R: 0.025,       // m rope radius (thin cylinders)
+  ROPE_R: 0.006,       // m winch cable radius
   MAXPTS: 48,          // rope polyline points
   MAXMARK: 160,        // metre marks per rope
   SAG_SEGS: 18,        // points of a sagging free part
   WING_RATE: 10,       // 1/s membrane spread (≈ 0.2 s)
-  TAIL: 0.1,           // m of rope sticking out below the (lowest) fist
+  TAIL: 0.1,           // m of rope sticking out below the fist
   TAIL_SEGS: 3,
   FIST_IN: 0.022,      // m, rope end: knuckle line moved this far into the palm
 };
@@ -35,7 +35,7 @@ export class Gear {
     const MAXPTS = G.MAXPTS, MAXMARK = G.MAXMARK;
     const ropeMat = new THREE.MeshStandardMaterial({ color: '#f4f1ea', roughness: 0.6, emissive: '#333' });
     const cylGeo = new THREE.CylinderGeometry(G.ROPE_R, G.ROPE_R, 1, 6);
-    const markGeo = new THREE.CylinderGeometry(0.04, 0.04, 0.07, 8);
+    const markGeo = new THREE.CylinderGeometry(0.009, 0.009, 0.035, 8);
     const markMat = new THREE.MeshStandardMaterial({ roughness: 0.5 });
     const markDark = new THREE.Color('#2a3140'), markHot = new THREE.Color('#ff8a1f');
     const dashMat = new THREE.LineDashedMaterial({ color: '#ff8a1f', dashSize: 1, gapSize: 1, transparent: true, opacity: 0.95 });
@@ -144,6 +144,11 @@ export class Gear {
     return out;
   }
 
+  // The reinforced forearm winch carries the rope; hands remain free.
+  ropeTip(side, out = new THREE.Vector3()) {
+    return this.rig?.exo ? this.rig.exo.winchPoint(side, out) : this.handTip(side, out);
+  }
+
   // rig: posed Rig, ropes: [left, right] (rope objects or null), body: physics Body, dt (s)
   update(rig, ropes, body, dt) {
     this.rig = rig;
@@ -159,13 +164,7 @@ export class Gear {
       const r = ropes && ropes[i], rv = this.ropes[i];
       const vis = !!(r && r.anchor);
       rv.segs.visible = rv.line.visible = rv.knot.visible = rv.marks.visible = rv.dash.visible = vis;
-      if (vis) {
-        // the other hand helps on this rope if its fist sits on the rope's extension
-        let other = null;
-        const o = ropes[1 - i];
-        if (!r.flying && !(o && o.anchor)) other = this.handTip(1 - i, this._tips[1 - i]);
-        this._drawRope(rv, r, this.handTip(i, this._tips[i]), other);
-      }
+      if (vis) this._drawRope(rv, r, this.ropeTip(i, this._tips[i]));
     }
 
     // ---- wingsuit
@@ -265,7 +264,7 @@ export class Gear {
 
   // One rope: anchor → wraps → free part (sagging if slack) → hand; cylinders, line,
   // dashes and length marks along it.
-  _drawRope(rv, r, hand, other = null) {
+  _drawRope(rv, r, hand) {
     const pts = this._pts, MAX = G.MAXPTS;
     let n = 0;
     pts[n++].copy(r.anchor);
@@ -283,15 +282,9 @@ export class Gear {
       }
     }
     pts[n++].copy(hand);
-    // tail: the rope runs on through the fist (and through the second hand if it holds the
-    // same rope just below), then hangs a little
-    if (!r.flying && n >= 2 && n < MAX - 5) {
+    // tail: the rope runs on through the fist, then hangs a little
+    if (!this.rig?.exo && !r.flying && n >= 2 && n < MAX - 5) {
       const d = this._t.subVectors(pts[n - 1], pts[n - 2]).normalize();
-      if (other) {
-        const w = this._t2.subVectors(other, hand);
-        const along = w.dot(d), off = w.addScaledVector(d, -along).length();
-        if (along > 0.03 && along < 0.3 && off < 0.08) { pts[n++].copy(other); }
-      }
       const last = pts[n - 1];
       for (let k = 1; k <= G.TAIL_SEGS; k++) {
         const t = k / G.TAIL_SEGS;

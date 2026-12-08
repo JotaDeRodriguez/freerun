@@ -15,6 +15,7 @@ import { Locomotion } from './locomotion.js';
 import { Ragdoll } from './ragdoll.js';
 import { AirPoser } from './airposes.js';
 import { Gear } from './gear.js';
+import { Exosuit } from './exosuit.js';
 
 const FADE_TO_GROUND = 0.12, FADE_TO_AIR = 0.08; // s
 const TELEPORT = 4;                               // m of hip travel in one frame = a respawn
@@ -26,8 +27,9 @@ export class CharacterView {
     this.p = Array.from({ length: N }, () => new THREE.Vector3()); // displayed particles (POV camera)
     this.ready = false;
     this.gear = new Gear(scene);
-    Rig.load(import.meta.env.BASE_URL + 'models/malebase.glb', scene, legLen).then((rig) => {
+    Rig.load(import.meta.env.BASE_URL + 'models/freerun-exo.glb', scene, legLen).then((rig) => {
       this.rig = rig;
+      rig.exo = Exosuit.attach(rig, scene);
       this.loco = new Locomotion(rig, world);
       this.ragdoll = new Ragdoll(rig, world);
       this.air = new AirPoser(rig);
@@ -73,6 +75,7 @@ export class CharacterView {
         this.fade = 0; this.fadeDur = mode === 'ground' ? FADE_TO_GROUND : FADE_TO_AIR;
       } else this.fade = this.fadeDur = 1;
       if (mode === 'ground') this.loco.reset();
+      else this.air.resetFilters(); // de-jitter history is stale after time on the ground
     }
 
     let out;
@@ -82,7 +85,8 @@ export class CharacterView {
       const t = this.airT = this.air.update(x, b, ropes, dt);
       const torso = this._torso;
       torso.pos.copy(x[H]);
-      frameFromUpFwd(this._up.subVectors(x[S], x[H]), this._fwd.subVectors(x[C], x[B]), torso.q);
+      if (t.torsoQ) torso.q.copy(t.torsoQ); // de-jittered physics torso frame
+      else frameFromUpFwd(this._up.subVectors(x[S], x[H]), this._fwd.subVectors(x[C], x[B]), torso.q);
       if (mode !== this.mode) {
         // the ragdoll takes over from the pose on screen, carrying its motion
         if (this.mode) this.ragdoll.reset(this.pose, this.prev, dt);
@@ -111,6 +115,7 @@ export class CharacterView {
     const g = mode === 'ground' ? this.loco.grip : this.airT.grip;
     rig.grip('l', g[0]); rig.grip('r', g[1]);
     rig.root.visible = true;
+    rig.exo?.update();
     this.gear.update(rig, ropes, b, dt);
   }
 }

@@ -13,6 +13,12 @@
 // States switch with a short blend (BLEND s) done in the torso frame (so it survives
 // fast motion and teleports), continuous parameters (fall speed, toggles, climbing) are
 // smoothed on their own.
+// The pose plan (body.plan, planner.js) is blended over the jump / fall / rope poses by
+// its commitment k: knee, hip and spine angles, arm directions, toe point, muscle tone,
+// so the drawn body holds the same gymnastic shape the physics is holding. The plan's
+// numbers pass through a critically damped spring (no snapping, no overshoot).
+// The physics inputs (torso frame, hand points, leg line) are de-jittered first:
+// res.torsoQ is the filtered torso frame the ragdoll is pinned to.
 import * as THREE from 'three';
 import { SEGMENTS, frameFromUpFwd } from './rig.js';
 import { S, C, B, H, F, N, HANDS } from '../physics.js';
@@ -34,13 +40,56 @@ for (const sd of ['l', 'r']) {
   for (const b of ['calf', 'clavicle', 'foot', 'hand', 'lowerarm', 'thigh', 'upperarm']) NM[sd][b] = `${b}_${sd}`;
 }
 const Q = () => new THREE.Quaternion();
+const TAU = 2 * Math.PI;
+
+// Plan shapes the AirPoser draws (body.plan.shape, see planner.js); the rest (ground, wing,
+// chute, curl) keep their own poses. Per shape, what the plan's continuous fields don't
+// say: [ankle plantarflex (rad, pointed toes in the air), hip abduction (rad, legs
+// together unless a straddle), neck/head (+ = chin in, − = head back), hands on the shins]
+const SHAPE_POSE = {
+  hang:    [0.5, 0.03, -0.05, 0],
+  hollow:  [0.72, 0.02, 0.18, 0],
+  arch:    [0.72, 0.03, -0.22, 0],
+  pike:    [0.72, 0.02, 0.12, 0],
+  tuck:    [0.62, 0.1, 0.28, 1],
+  layout:  [0.72, 0.02, -0.04, 0],
+  land:    [0.08, 0.1, 0.06, 0],
+  skydive: [0.6, 0.22, -0.25, 0],
+};
+const PLAN_STATE = { rope: true, jump: true, fall: true };
+// smoothed plan parameters: k, hipFlex, hipSide, knee, spine, ankle, abduct, neck, shin grab
+const NPL = 9;
+
+// Adaptive low-pass (the "1€ filter", Casiez et al. 2012) on a Vector3: smooths hard while
+// the signal is slow (that is the jitter), barely when it moves fast (no lag on a real
+// swing); `cap` (m or unit-vector length) bounds how far it may trail the raw signal.
+class Euro3 {
+  constructor(fmin, beta, dcut, cap) {
+    this.fmin = fmin; this.beta = beta; this.dcut = dcut; this.cap = cap;
+    this.x = V(); this.dx = V(); this._e = V(); this.on = false;
+  }
+  f(v, dt) {
+    if (!this.on) { this.x.copy(v); this.dx.set(0, 0, 0); this.on = true; return this.x; }
+    const d = this._e.subVectors(v, this.x).divideScalar(dt);
+    this.dx.lerp(d, 1 - Math.exp(-TAU * this.dcut * dt));
+    const fc = this.fmin + this.beta * this.dx.length();
+    this.x.lerp(v, 1 - Math.exp(-TAU * fc * dt));
+    const e = this._e.subVectors(v, this.x), l = e.length();
+    if (l > this.cap) this.x.addScaledVector(e, 1 - this.cap / l);
+    return this.x;
+  }
+}
+// exact step of a critically damped spring (x, v toward t at rate w), arrays at index i
+function springTo(x, v, i, t, w, dt) {
+  const y = x[i] - t, e = Math.exp(-w * dt), a = (v[i] + w * y) * dt;
+  x[i] = t + (y + a) * e;
+  v[i] = (v[i] - w * a) * e;
+}
 
 // ---- tuning
 export const AIR_TUNING = {
   BLEND: 0.2,            // s, state switch blend
   GRIP_ALONG: 0.02,      // m, grip moved this far along the rope from the physics hand
-  FREE_ON: 0.06,         // m, one rope: the free hand grips once the physics puts it this close
-  FREE_OFF: 0.1,         // m … to the rope line, and lets go beyond this (hysteresis)
   FIST_IN: 0.022,        // m, rope axis from the knuckle tip toward the palm (match GEAR_TUNING.FIST_IN)
   ROPE_GRIP: 0.72,       // finger curl around the rope (1 = tight fist, no room for the rope)
   CLIMB_AMP: 0.11,       // m, hand-over-hand: each hand ± this along the rope …
@@ -50,6 +99,19 @@ export const AIR_TUNING = {
   ARCH_V0: 9, ARCH_V1: 26, // m/s: relaxed fall → full skydive arch
   TOGGLE_UP: 0.40,       // m above the shoulder joint, toggles released
   TOGGLE_DOWN: -0.30,    // m, toggles fully pulled (waist)
+  // ---- de-jitter of the physics inputs (the target must not shake: the ragdoll would
+  // follow every shake as wobble)
+  TORSO_FMIN: 5,         // Hz, torso frame low-pass cutoff when not turning …
+  TORSO_BETA: 1.2,       // Hz per rad/s … rising with the turn rate
+  TORSO_DCUT: 4,         // Hz, cutoff of the turn-rate estimate (used to predict: no lag in a spin)
+  TORSO_CAP: 0.12,       // rad, max lag behind the physics torso
+  HAND_FMIN: 6, HAND_BETA: 1.5, HAND_CAP: 0.04,   // physics hand points (torso frame; Hz, Hz per m/s, m)
+  LEG_FMIN: 5, LEG_BETA: 2, LEG_CAP: 0.12,        // physics leg direction (torso frame)
+  // ---- plan (body.plan) following
+  PLAN_W: 18,            // rad/s, critically damped spring on the plan's shape parameters
+  PLAN_LEGDIR: 0.35,     // share of the plan's hip angle in the drawn leg line (rest: the physics leg)
+  KNEE_MAX: 2.4,         // rad knee bend at plan.knee = 1 (deep tuck, as the crash curl)
+  ARM_REACH: 0.5,        // m shoulder → wrist for a planned arm direction (elbow a little soft)
 };
 const T = AIR_TUNING;
 
@@ -79,19 +141,24 @@ export class AirPoser {
     this._up = V(); this._fwd = V(); this._side = V(); this._vel = V();
     this._Fq = Q(); this._Fqi = Q(); this._q = Q(); this._q2 = Q(); this._q3 = Q();
     this._a = V(); this._b = V(); this._c = V(); this._d = V(); this._e = V(); this._p = V(); this._t = V();
-    this._u = [V(), V()];
-    this._pf = V();
+    this._u = V();
     this._legs = [[0, 0, 0, 0], [0, 0, 0, 0]];
     this._shrug = [0, 0];
     this._spineSum = 0;
     this._setSpine = (a0, a1, a2, neck, head) => {
-      this._rel('spine_01', a0); this._rel('spine_02', a1); this._rel('spine_03', a2);
-      this._rel('neck_01', neck); this._rel('head', head);
-      this._spineSum = a0 + a1 + a2;
+      const sp = this._sp; sp[0] = a0; sp[1] = a1; sp[2] = a2; sp[3] = neck; sp[4] = head;
     };
     this._ax = V(); this._pm = V(); this._qf = Q(); this._qh = Q();
     this._e3 = new THREE.Euler();
     this._dn = new THREE.Vector3(0, -1, 0);
+    this._Fraw = Q(); this._fq = Q(); this._fqPrev = Q(); this._fw = V(); this._fqOn = false;
+    this._hEuro = [0, 1].map(() => new Euro3(T.HAND_FMIN, T.HAND_BETA, 1, T.HAND_CAP));
+    this._lEuro = new Euro3(T.LEG_FMIN, T.LEG_BETA, 1, T.LEG_CAP);
+    this._hp = [V(), V()];          // de-jittered physics hand points (world)
+    this._sp = [0, 0, 0, 0, 0];     // spine_01..03, neck, head (rad) before it is applied
+    this._pl = { x: new Float64Array(NPL), v: new Float64Array(NPL), t: new Float64Array(NPL), on: false,
+      arm: [0, 1].map(() => ({ x: new Float64Array([0, -1, 0, 0]), v: new Float64Array(4) })) }; // dir xyz, w
+    this._pd = V(); this._wp = V(); this._pp = V();
     // rest palm normals (world rest frame = character frame), from the finger curl direction
     this.palmRest = { l: this._palm('l'), r: this._palm('r') };
     this.reset();
@@ -119,12 +186,40 @@ export class AirPoser {
 
   reset() {
     this.state = '';
-    this.blendT = 1;
     if (this._bt) for (const n of SEGMENTS) this._bt[n] = 1;
-    this._freeOn = [true, true];
     this.lead = 0;
-    this.k = { rise: 0, arch: 0, pull: [0, 0], climbPh: 0, climbRate: 0, climb: 0, legW: 1, fly: [0, 0] };
+    this.k = { rise: 0, arch: 0, pull: [0, 0], climbPh: 0, climbRate: 0, climb: 0, fly: [0, 0] };
     this._init = false;
+    this.resetFilters();
+    if (this._pl) { this._pl.on = false; this._pl.x[0] = this._pl.v[0] = 0; }
+  }
+
+  // forget the de-jitter history (teleport, or back in the air after the ground)
+  resetFilters() {
+    this._fqOn = false;
+    if (this._hEuro) { this._hEuro[0].on = this._hEuro[1].on = false; this._lEuro.on = false; }
+  }
+
+  // Torso frame low-pass with prediction: the frame is advanced by the smoothed turn rate
+  // and then pulled toward the physics frame with a cutoff that rises with the turn rate
+  // (jitter of a slow body is smoothed, a fast flip is followed without lag).
+  _filtFrame(Fraw, dt) {
+    const q = this._fq;
+    if (!this._fqOn) { q.copy(Fraw); this._fqPrev.copy(Fraw); this._fw.set(0, 0, 0); this._fqOn = true; return q; }
+    const e = this._q.copy(Fraw).multiply(this._q2.copy(this._fqPrev).invert());
+    if (e.w < 0) { e.x = -e.x; e.y = -e.y; e.z = -e.z; e.w = -e.w; }
+    const s = Math.hypot(e.x, e.y, e.z);
+    const wr = this._t.set(0, 0, 0);
+    if (s > 1e-9) wr.set(e.x, e.y, e.z).multiplyScalar(2 * Math.atan2(s, e.w) / (s * dt));
+    if (!(wr.lengthSq() < 1e4)) wr.set(0, 0, 0);
+    this._fqPrev.copy(Fraw);
+    this._fw.lerp(wr, 1 - Math.exp(-TAU * T.TORSO_DCUT * dt));
+    const wl = this._fw.length();
+    if (wl > 1e-6) q.premultiply(this._q.setFromAxisAngle(this._t.copy(this._fw).divideScalar(wl), wl * dt));
+    q.slerp(Fraw, 1 - Math.exp(-TAU * (T.TORSO_FMIN + T.TORSO_BETA * wl) * dt));
+    const d = Math.min(1, Math.abs(q.dot(Fraw))), err = 2 * Math.acos(d);
+    if (err > T.TORSO_CAP) q.slerp(Fraw, 1 - T.TORSO_CAP / err);
+    return q.normalize();
   }
 
   // world vector from torso-frame components (x = side / model-left, y = up, z = fwd)
@@ -200,7 +295,7 @@ export class AirPoser {
     this._twistToForearm(pose, sd);
   }
 
-  // climbing: hand over hand, both hands cycling below their physics points (already at
+  // climbing: hand over hand, each roped hand cycling below its physics point (already at
   // full reach); the hand travelling up loosens its grip
   _along(hangOff, h) {
     const k = this.k;
@@ -224,7 +319,7 @@ export class AirPoser {
     if (!(dt > 0)) dt = 1e-4;
     this._dt = dt;
 
-    // ---- torso frame
+    // ---- torso frame (physics, de-jittered: res.torsoQ is what the ragdoll pins to)
     const up = this._up.subVectors(x[S], x[H]);
     if (up.lengthSq() < 1e-8) up.set(0, 1, 0);
     up.normalize();
@@ -232,9 +327,16 @@ export class AirPoser {
     fwd.addScaledVector(up, -fwd.dot(up));
     if (fwd.lengthSq() < 1e-8) fwd.set(0, 0, 1).addScaledVector(up, -up.z);
     fwd.normalize();
-    const side = this._side.crossVectors(up, fwd);
-    const Fq = frameFromUpFwd(up, fwd, this._Fq);
+    const Fq = this._Fq.copy(this._filtFrame(frameFromUpFwd(up, fwd, this._Fraw), dt));
+    up.set(0, 1, 0).applyQuaternion(Fq); fwd.set(0, 0, 1).applyQuaternion(Fq);
+    const side = this._side.set(1, 0, 0).applyQuaternion(Fq);
     const Fqi = this._Fqi.copy(Fq).invert();
+    res.torsoQ = Fq;
+    // physics hand points, de-jittered in the torso frame (relative to the hips)
+    for (let h = 0; h < 2; h++) {
+      const l = this._a.subVectors(x[HANDS[h]], x[H]).applyQuaternion(Fqi);
+      this._hp[h].copy(this._hEuro[h].f(l, dt)).applyQuaternion(Fq).add(x[H]);
+    }
 
     // ---- body velocity
     const vel = this._vel.set(0, 0, 0);
@@ -279,13 +381,33 @@ export class AirPoser {
     }
     this._ropeKey = ropeKey;
 
+    // ---- the pose plan (body.plan, planner.js): target shape parameters, smoothed
+    const plan = body && body.plan, pl = this._pl, px = pl.x, pt = pl.t;
+    const sh0 = plan && PLAN_STATE[state] ? SHAPE_POSE[plan.shape] : null;
+    const pkT = sh0 ? clamp(plan.k || 0, 0, 1) : 0;
+    if (sh0 && pkT > 0) {
+      pt[1] = plan.hipFlex || 0; pt[2] = plan.hipSide || 0; pt[3] = clamp(plan.knee || 0, 0, 1);
+      pt[4] = plan.spine || 0; pt[5] = sh0[0]; pt[6] = sh0[1]; pt[7] = sh0[2]; pt[8] = sh0[3];
+      if (!pl.on) { for (let j = 1; j < NPL; j++) { px[j] = pt[j]; pl.v[j] = 0; } pl.on = true; }
+    } // (no plan: k fades out, the shape parameters hold)
+    pt[0] = pkT;
+    for (let j = 0; j < NPL; j++) springTo(px, pl.v, j, pt[j], T.PLAN_W, dt);
+    const pk = clamp(px[0], 0, 1);
+    for (let i = 0; i < 2; i++) {
+      const a = plan && plan.arms && plan.arms[i], ax = pl.arm[i];
+      const aw = a && a.dir && pkT > 0 ? clamp(a.w || 0, 0, 1) : 0;
+      if (aw > 0) for (let j = 0; j < 3; j++) springTo(ax.x, ax.v, j, a.dir.getComponent(j), T.PLAN_W, dt);
+      springTo(ax.x, ax.v, 3, aw, T.PLAN_W, dt);
+    }
+
     // ---- continuous parameters
     const riseT = state === 'jump' ? smooth(vel.y, -1, 3) : 0;
     k.rise += (riseT - k.rise) * damp(dt, riseT > k.rise ? 12 : 4);
     // the skydive arch is for a body lying on the airflow (chest toward the direction of
     // travel, belly to the wind); falling upright or on the back stays relaxed
     const belly = speed > 1 ? fwd.dot(vel) / speed : 0;
-    const archT = state === 'fall' ? smooth(speed, T.ARCH_V0, T.ARCH_V1) * smooth(belly, 0.35, 0.8) : 0;
+    let archT = state === 'fall' ? smooth(speed, T.ARCH_V0, T.ARCH_V1) * smooth(belly, 0.35, 0.8) : 0;
+    if (sh0 && plan.shape === 'skydive' && state !== 'rope') archT = Math.max(archT, pkT);
     k.arch += (archT - k.arch) * damp(dt, 3);
     const climbIn = body && body.ctrl ? clamp(body.ctrl.climb || 0, -1, 1) : 0;
     k.climb += ((state === 'rope' ? Math.abs(climbIn) : 0) - k.climb) * damp(dt, 8);
@@ -321,7 +443,7 @@ export class AirPoser {
       setSpine(-0.03, -0.04, -0.02, -0.08, -0.15);
       setLeg(legs[0], -0.18, 0.05, 0.32, 0.35); setLeg(legs[1], -0.08, 0.05, 0.22, 0.3);
       shrug[0] = shrug[1] = T.SHRUG_HANG * hk;
-      tone.legs = 0.4; tone.arms = 0.9; tone.spine = 0.5; tone.head = 0.5;
+      tone.legs = 0.6; tone.arms = 0.9; tone.spine = 0.65; tone.head = 0.55;
     } else if (state === 'wing') {
       setSpine(-0.06, -0.06, -0.04, -0.4, -0.4);
       setLeg(legs[0], 0.04, 0.3, 0.08, 0.7); setLeg(legs[1], 0.04, 0.3, 0.08, 0.7);
@@ -352,6 +474,27 @@ export class AirPoser {
       tone.head = lerp(0.45, 0.55, ar);
     }
 
+    // ---- the plan's shape, blended in by its commitment k. Legs: the knee bends by the
+    // plan, the thigh comes forward by half of it so the hip→ankle line stays on the
+    // (physics) leg line, legs together, toes pointed; spine curve from plan.spine.
+    const spv = this._sp;
+    if (pk > 1e-3 && PLAN_STATE[state]) {
+      const kn = clamp(px[3], 0, 1) * T.KNEE_MAX, ank = px[5], abd = px[6];
+      for (let i = 0; i < 2; i++) {
+        const L = legs[i];
+        L[0] = lerp(L[0], -0.5 * kn, pk); L[1] = lerp(L[1], abd, pk);
+        L[2] = lerp(L[2], kn, pk); L[3] = lerp(L[3], ank, pk);
+      }
+      const sp = px[4], nk = px[7];
+      spv[0] = lerp(spv[0], 0.3 * sp, pk); spv[1] = lerp(spv[1], 0.4 * sp, pk); spv[2] = lerp(spv[2], 0.3 * sp, pk);
+      spv[3] = lerp(spv[3], 0.2 * sp + 0.5 * nk, pk); spv[4] = lerp(spv[4], 0.15 * sp + 0.5 * nk, pk);
+      const pto = plan && plan.tone;
+      if (pto && pk > 0) for (const g of ['legs', 'arms', 'spine', 'head']) if (pto[g] != null) tone[g] = lerp(tone[g], clamp(pto[g], 0, 1), pk);
+    }
+    this._rel('spine_01', spv[0]); this._rel('spine_02', spv[1]); this._rel('spine_03', spv[2]);
+    this._rel('neck_01', spv[3]); this._rel('head', spv[4]);
+    this._spineSum = spv[0] + spv[1] + spv[2];
+
     // pelvis tilt: half the spine curve goes into the pelvis so the chest stays on H→S
     this._rel('pelvis', -0.5 * this._spineSum);
     const pelInv = this._q.copy(R.pelvis).invert();
@@ -360,6 +503,12 @@ export class AirPoser {
     const lf = this._a.subVectors(x[F], x[H]);
     if (lf.lengthSq() > 1e-6) {
       lf.normalize().applyQuaternion(Fqi);
+      lf.copy(this._lEuro.f(lf, dt)).normalize();
+      if (pk > 1e-3 && PLAN_STATE[state]) { // lean the drawn leg line toward the plan's hip angle (+ flex = legs forward)
+        const hf = px[1], hs = px[2];
+        const pd = this._pd.set(Math.sin(hs), -Math.cos(hf) * Math.cos(hs), Math.sin(hf) * Math.cos(hs));
+        lf.lerp(pd, T.PLAN_LEGDIR * pk).normalize();
+      }
       qd.setFromUnitVectors(this._dn, lf);
       if (legW < 1) qd.slerp(this._q3.identity(), 1 - legW);
     }
@@ -368,7 +517,7 @@ export class AirPoser {
       this._rel(NM[sd].thigh, L[0], 0, s * L[1]);
       R[NM[sd].thigh].premultiply(qd).premultiply(pelInv);
       this._rel(NM[sd].calf, L[2]);
-      this._rel(NM[sd].foot, L[3] - 0.0);
+      this._rel(NM[sd].foot, L[3]);
       this._rel(NM[sd].clavicle, 0, 0, s * shrug[i]);
     }
     // arms start from rest relative to the clavicle; IK below
@@ -389,7 +538,7 @@ export class AirPoser {
         this._armAimed(pose, sd, tip, dir, pm, pole);
         res.grip[i] = 0.85;
       } else if (state === 'rope') {
-        this._ropeArm(pose, i, x, ropes, attached, nAtt, res);
+        this._ropeArm(pose, i, ropes, attached, nAtt, res);
       } else if (state === 'wing') {
         const dir = this._L(this._a, s * 0.92, -0.4, -0.12).normalize();
         const tip = this._e.copy(sh).addScaledVector(dir, 0.6);
@@ -414,6 +563,7 @@ export class AirPoser {
         const ax = s * 0.38, ay = 0.18, az = -0.03;
         this._L(wr, lerp(lerp(rx, jx, ri), ax, ar), lerp(lerp(ry, jy, ri), ay, ar), lerp(lerp(rz, jz, ri), az, ar)).add(sh);
         this._L(pole, s * lerp(0.5, 0.45, ar), lerp(-0.4, -0.7, ar), lerp(-0.8, -0.2, ar));
+        const gw = this._planArm(pose, i, sh, wr, pole, pk);
         if (ar > 0.05) {
           const dir = this._a.subVectors(wr, sh); dir.addScaledVector(this._up, 0.3).normalize();
           dir.lerp(this._L(this._t, s * 0.3, 0.9, 0.1), 0.5).normalize();
@@ -426,6 +576,7 @@ export class AirPoser {
             pose.q[NM[sd].hand].slerp(hq, ar);
           }
         } else this._armRelaxed(pose, sd, wr, pole);
+        if (gw > 0.02) this._shinHand(pose, i, gw);
         // a rope shot in flight: that arm points along it
         const fl = k.fly[i];
         if (fl > 0.01 && ropes && ropes[i] && ropes[i].anchor) {
@@ -438,7 +589,7 @@ export class AirPoser {
             this._armRelaxed(pose, sd, wr, pole, 0.05);
           }
         }
-        res.grip[i] = lerp(lerp(0.3, 0.2, ar), 0.85, k.fly[i]);
+        res.grip[i] = lerp(lerp(lerp(0.3, 0.2, ar), 0.85, gw), 0.85, k.fly[i]);
       }
     }
     rig.fk(pose);
@@ -466,6 +617,45 @@ export class AirPoser {
     return res;
   }
 
+  // Free arm i under the plan (blended into the default wrist target `wr` / elbow `pole`
+  // in place): the shape's hands on the shins (tuck), then the plan's arm direction
+  // (torso frame, arms[i].dir) by its weight. Returns the shin-grab weight.
+  _planArm(pose, i, sh, wr, pole, pk) {
+    if (!(pk > 1e-3)) return 0;
+    const sd = i ? 'r' : 'l', s = i ? -1 : 1, ax = this._pl.arm[i];
+    const aw = pk * clamp(ax.x[3], 0, 1);
+    const gw = pk * clamp(this._pl.x[8], 0, 1) * (1 - aw);
+    if (gw > 1e-3) {
+      const kn = pose.p[NM[sd].calf], an = pose.p[NM[sd].foot];
+      const tip = this._e.lerpVectors(kn, an, 0.3).addScaledVector(this._fwd, 0.05).addScaledVector(this._side, s * 0.03);
+      const dir = this._a.copy(this._side).multiplyScalar(-s).addScaledVector(this._up, -0.4).normalize();
+      wr.lerp(tip.addScaledVector(dir, -0.09), gw);
+      pole.lerp(this._L(this._pp, s * 0.9, -0.4, 0.1), gw);
+    }
+    if (aw > 1e-3) {
+      const d = this._L(this._wp, ax.x[0], ax.x[1], ax.x[2]);
+      if (d.lengthSq() > 1e-4) {
+        d.normalize();
+        const w = d.multiplyScalar(T.ARM_REACH).add(sh);
+        const pp = this._elbowPole(this._pp, sh, w, s);
+        wr.lerp(w, aw);
+        pole.lerp(pp, aw);
+      }
+    }
+    return gw;
+  }
+
+  // tuck: the hand closes over the shin (aimed like the crash curl), faded in by gw
+  _shinHand(pose, i, gw) {
+    const rig = this.rig, sd = i ? 'r' : 'l', s = i ? -1 : 1, hn = NM[sd].hand;
+    const hq = this._qh.copy(pose.q[hn]);
+    const dir = this._a.copy(this._side).multiplyScalar(-s).addScaledVector(this._up, -0.4).normalize();
+    const pm = this._p.copy(this._up).multiplyScalar(-0.2).addScaledVector(this._fwd, -1).normalize();
+    rig.aim(pose, hn, dir, pm, this.palmRest[sd]);
+    this._qf.copy(pose.q[hn]);
+    pose.q[hn].copy(hq).slerp(this._qf, gw);
+  }
+
   // Elbow pole (world direction the elbow points) for an arm from shoulder `sh` to hand
   // `hand`, s = +1 left / -1 right. Hand overhead: elbow out to the side and a little
   // forward; hand out to the side (arms spread in a T between two ropes): elbow down and
@@ -488,47 +678,41 @@ export class AirPoser {
   }
 
   // Rope arm i (0 = left). Each fist sits on its own physics hand point x[HANDS[i]]
-  // (rope i is tied there). One rope: the free hand grips the same rope when the physics
-  // has pulled it onto it (just below the holding hand), otherwise it reaches out for
-  // balance with the wrist where the physics has it.
-  _ropeArm(pose, i, x, ropes, attached, nAtt, res) {
+  // (rope i is tied there). An arm without a rope is free: its wrist goes where the
+  // physics has it (out to the side for balance, or the plan's arm direction).
+  _ropeArm(pose, i, ropes, attached, nAtt, res) {
     const sd = i ? 'r' : 'l', s = i ? -1 : 1;
     const fwd = this._fwd, side = this._side;
-    // rope direction per attached rope (from its hand toward the pivot)
-    for (let h = 0; h < 2; h++) {
-      if (!attached[h]) continue;
-      const u = this._u[h], r = ropes[h];
-      const pv = r.wraps && r.wraps.length ? r.wraps[r.wraps.length - 1].p : r.anchor;
-      u.subVectors(pv, x[HANDS[h]]);
-      if (u.lengthSq() < 1e-8) u.copy(this._up); else u.normalize();
-    }
-    const hand = x[HANDS[i]], tip = this._e, sh = pose.p[NM[sd].upperarm];
+    const hand = this._hp[i], tip = this._e, sh = pose.p[NM[sd].upperarm];
     const pole = this._elbowPole(this._d, sh, hand, s);
-    let u;
-    if (attached[i]) {
-      // own rope (two ropes, or the holding hand on one)
-      u = this._u[i];
-      tip.copy(hand).addScaledVector(u, this._along(T.GRIP_ALONG, nAtt === 2 ? i : 0));
-    } else {
-      // free hand, one rope: on it if the physics hand is close to the rope line through
-      // the holding hand
-      const o = 1 - i, ho = x[HANDS[o]];
-      u = this._u[o];
-      const d = this._pf.subVectors(hand, ho);
-      const along = d.dot(u);
-      d.addScaledVector(u, -along);
-      const dist = d.length();
-      const on = this._freeOn[i] ? dist < T.FREE_OFF : dist < T.FREE_ON; // hysteresis
-      if (on !== this._freeOn[i]) { this._freeOn[i] = on; this._snapBones(this._armBones[i], this._Fqi); }
-      if (!on) {
-        // rope off to the side: the free arm reaches out for balance (wrist on the physics hand)
-        this._armRelaxed(pose, sd, hand, pole, 0.1);
-        res.grip[i] = 0.3;
+    if (this.rig.exo) {
+      // The physical attachment is carried by the forearm winch, with an open,
+      // neutral hand. A second unconnected arm balances rather than gripping it.
+      if (!attached[i]) {
+        this._armRelaxed(pose, sd, hand, pole, 0.08);
+        res.grip[i] = 0.12;
         return;
       }
-      // grip on the rope line at the physics hand's height along it
-      tip.copy(ho).addScaledVector(u, along + this._along(T.GRIP_ALONG, 1));
+      const target = this._hands[i].copy(hand);
+      const wrist = this._wp;
+      for (let iteration = 0; iteration < 3; iteration++) {
+        this.rig.exo.wristTarget(sd, pose.q[NM[sd].lowerarm], target, wrist);
+        this._armRelaxed(pose, sd, wrist, pole, 0.04);
+      }
+      res.hands[i] = target;
+      res.grip[i] = 0.1;
+      return;
     }
+    if (!attached[i]) { // free arm (one rope): wrist on the physics hand
+      this._armRelaxed(pose, sd, hand, pole, 0.1);
+      res.grip[i] = 0.3;
+      return;
+    }
+    // rope direction, from the hand toward the pivot
+    const r = ropes[i], u = this._u;
+    u.subVectors(r.wraps && r.wraps.length ? r.wraps[r.wraps.length - 1].p : r.anchor, hand);
+    if (u.lengthSq() < 1e-8) u.copy(this._up); else u.normalize();
+    tip.copy(hand).addScaledVector(u, this._along(T.GRIP_ALONG, nAtt === 2 ? i : 0));
     // fist around the rope, thumb side up: knuckles toward the rope's far side and forward,
     // the rope running through the fist (index → pinky roughly along the rope)
     const dir = this._a.copy(side).multiplyScalar(-s * 0.75).addScaledVector(fwd, 0.35).addScaledVector(u, 0.3).normalize();
@@ -539,6 +723,6 @@ export class AirPoser {
     this._armAimed(pose, sd, tip, dir, palm, pole);
     const hv = this._hands[i].copy(tip);
     res.hands[i] = hv;
-    res.grip[i] = this._climbGrip(nAtt === 2 ? i : (attached[i] ? 0 : 1));
+    res.grip[i] = this._climbGrip(nAtt === 2 ? i : 0);
   }
 }
