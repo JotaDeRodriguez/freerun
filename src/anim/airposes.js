@@ -5,6 +5,8 @@
 // fwd = B→C) with rig.fromRel (joint rotations within human limits), then the arms are
 // placed with two-bone IK to wrist targets given relative to the shoulder joints, and the
 // grip hands are aimed so the hand TIP (rig.tipOff, middle knuckle) sits on the rope.
+// On ropes each fist sits on its own physics hand particle (x[HANDS[i]], rope i is tied
+// there); the other states place the hands from the rig shoulders.
 // The legs always follow the physics leg (H→F): the authored leg pose is turned as a whole
 // by the rotation that takes the torso's "down" to H→F (weighted per state).
 //
@@ -13,8 +15,8 @@
 // smoothed on their own.
 import * as THREE from 'three';
 import { SEGMENTS, frameFromUpFwd } from './rig.js';
+import { S, C, B, H, F, N, HANDS } from '../physics.js';
 
-const S = 0, C = 1, B = 2, H = 3, F = 4, A = 5;
 const clamp = THREE.MathUtils.clamp, lerp = THREE.MathUtils.lerp;
 const smooth = (x, a, b) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
 const damp = (dt, rate) => 1 - Math.exp(-dt * rate);
@@ -36,14 +38,13 @@ const Q = () => new THREE.Quaternion();
 // ---- tuning
 export const AIR_TUNING = {
   BLEND: 0.2,            // s, state switch blend
-  GRIP_SIDE: 0.09,       // m, two ropes: each grip this far toward its hand's side of A
-  GRIP_SIDE_ONE: 0.03,   // m, one rope: the holding hand's grip
-  GRIP_ALONG: 0.02,      // m, grip moved this far along the rope from A
-  SECOND_HAND: 0.11,     // m, one rope: the free hand grabs this far below the holding hand
+  GRIP_ALONG: 0.02,      // m, grip moved this far along the rope from the physics hand
+  FREE_ON: 0.06,         // m, one rope: the free hand grips once the physics puts it this close
+  FREE_OFF: 0.1,         // m … to the rope line, and lets go beyond this (hysteresis)
   FIST_IN: 0.022,        // m, rope axis from the knuckle tip toward the palm (match GEAR_TUNING.FIST_IN)
   ROPE_GRIP: 0.72,       // finger curl around the rope (1 = tight fist, no room for the rope)
   CLIMB_AMP: 0.11,       // m, hand-over-hand: each hand ± this along the rope …
-  CLIMB_MID: -0.12,      // m … around this point along the rope from A (below it)
+  CLIMB_MID: -0.12,      // m … around this point along the rope from the physics hand (below it)
   CLIMB_RATE: 7,         // rad/s of the climb cycle at full climb input
   SHRUG_HANG: 0.55,      // rad clavicle elevation hanging
   ARCH_V0: 9, ARCH_V1: 26, // m/s: relaxed fall → full skydive arch
@@ -79,6 +80,7 @@ export class AirPoser {
     this._Fq = Q(); this._Fqi = Q(); this._q = Q(); this._q2 = Q(); this._q3 = Q();
     this._a = V(); this._b = V(); this._c = V(); this._d = V(); this._e = V(); this._p = V(); this._t = V();
     this._u = [V(), V()];
+    this._pf = V();
     this._legs = [[0, 0, 0, 0], [0, 0, 0, 0]];
     this._shrug = [0, 0];
     this._spineSum = 0;
@@ -121,7 +123,7 @@ export class AirPoser {
     if (this._bt) for (const n of SEGMENTS) this._bt[n] = 1;
     this._freeOn = [true, true];
     this.lead = 0;
-    this.k = { rise: 0, arch: 0, pull: [0, 0], climbPh: 0, climbRate: 0, climb: 0, hang: 0, legW: 1, fly: [0, 0] };
+    this.k = { rise: 0, arch: 0, pull: [0, 0], climbPh: 0, climbRate: 0, climb: 0, legW: 1, fly: [0, 0] };
     this._init = false;
   }
 
@@ -198,8 +200,8 @@ export class AirPoser {
     this._twistToForearm(pose, sd);
   }
 
-  // climbing: hand over hand, both hands cycling below A (A is already at full reach);
-  // the hand travelling up loosens its grip
+  // climbing: hand over hand, both hands cycling below their physics points (already at
+  // full reach); the hand travelling up loosens its grip
   _along(hangOff, h) {
     const k = this.k;
     return lerp(hangOff, T.CLIMB_MID + T.CLIMB_AMP * Math.sin(k.climbPh + h * Math.PI), k.climb);
@@ -238,7 +240,7 @@ export class AirPoser {
     const vel = this._vel.set(0, 0, 0);
     if (body && body.v) {
       let m = 0;
-      for (let i = 0; i < 6; i++) { const mi = body.m ? body.m[i] : 1; vel.addScaledVector(body.v[i], mi); m += mi; }
+      for (let i = 0; i < N; i++) { const mi = body.m ? body.m[i] : 1; vel.addScaledVector(body.v[i], mi); m += mi; }
       vel.divideScalar(m || 1);
     }
     if (!(vel.lengthSq() < 1e6)) vel.set(0, 0, 0);
@@ -464,48 +466,69 @@ export class AirPoser {
     return res;
   }
 
-  // Rope arm i (0 = left). Grip points from A (the one physics hand point).
+  // Elbow pole (world direction the elbow points) for an arm from shoulder `sh` to hand
+  // `hand`, s = +1 left / -1 right. Hand overhead: elbow out to the side and a little
+  // forward; hand out to the side (arms spread in a T between two ropes): elbow down and
+  // back. Kept well off the shoulder→hand line so rig.ik2 never flips a straight arm.
+  _elbowPole(out, sh, hand, s) {
+    const a = this._t.subVectors(hand, sh);
+    const l = a.length();
+    if (l < 1e-6) return this._L(out, s * 0.85, -0.1, 0.45);
+    a.divideScalar(l);
+    const t = smooth(s * a.dot(this._side), 0.3, 0.8);
+    this._L(out, lerp(s * 0.85, 0, t), lerp(-0.1, -1, t), lerp(0.45, -0.3, t));
+    // fallbacks if the pole still lies within ~12° of the arm line
+    let r = out.dot(a);
+    if (out.lengthSq() - r * r < 0.04 * out.lengthSq()) {
+      this._L(out, 0, -0.3, -1);
+      r = out.dot(a);
+      if (out.lengthSq() - r * r < 0.04 * out.lengthSq()) this._L(out, s, 0, 0);
+    }
+    return out;
+  }
+
+  // Rope arm i (0 = left). Each fist sits on its own physics hand point x[HANDS[i]]
+  // (rope i is tied there). One rope: the free hand grips the same rope when the physics
+  // has pulled it onto it (just below the holding hand), otherwise it reaches out for
+  // balance with the wrist where the physics has it.
   _ropeArm(pose, i, x, ropes, attached, nAtt, res) {
-    const rig = this.rig, k = this.k, sd = i ? 'r' : 'l', s = i ? -1 : 1;
-    const up = this._up, fwd = this._fwd, side = this._side;
-    // rope direction per attached rope (from A toward the pivot)
+    const sd = i ? 'r' : 'l', s = i ? -1 : 1;
+    const fwd = this._fwd, side = this._side;
+    // rope direction per attached rope (from its hand toward the pivot)
     for (let h = 0; h < 2; h++) {
-      const u = this._u[h];
       if (!attached[h]) continue;
-      const r = ropes[h];
+      const u = this._u[h], r = ropes[h];
       const pv = r.wraps && r.wraps.length ? r.wraps[r.wraps.length - 1].p : r.anchor;
-      u.subVectors(pv, x[A]);
-      if (u.lengthSq() < 1e-8) u.copy(up); else u.normalize();
+      u.subVectors(pv, x[HANDS[h]]);
+      if (u.lengthSq() < 1e-8) u.copy(this._up); else u.normalize();
     }
-    const tip = this._e, sh = pose.p[NM[sd].upperarm];
-    const pole = this._L(this._d, s * 0.85, -0.1, 0.45);
-    let onRope = true, u;
-    if (nAtt === 2) {
+    const hand = x[HANDS[i]], tip = this._e, sh = pose.p[NM[sd].upperarm];
+    const pole = this._elbowPole(this._d, sh, hand, s);
+    let u;
+    if (attached[i]) {
+      // own rope (two ropes, or the holding hand on one)
       u = this._u[i];
-      tip.copy(x[A]).addScaledVector(side, s * T.GRIP_SIDE).addScaledVector(u, this._along(T.GRIP_ALONG, i));
+      tip.copy(hand).addScaledVector(u, this._along(T.GRIP_ALONG, nAtt === 2 ? i : 0));
     } else {
-      const o = attached[0] ? 0 : 1;
+      // free hand, one rope: on it if the physics hand is close to the rope line through
+      // the holding hand
+      const o = 1 - i, ho = x[HANDS[o]];
       u = this._u[o];
-      const so = o ? -1 : 1;
-      // both hands on the one rope (hanging), the free one just below the holding one
-      const base = this._p.copy(x[A]).addScaledVector(side, so * T.GRIP_SIDE_ONE); // the pair straddles A
-      const hang = smooth(u.dot(up), 0.35, 0.75);
-      if (i === 0) k.hang += (hang - k.hang) * damp(this._dt, 10);
-      if (i === o) tip.copy(base).addScaledVector(u, this._along(0.25 * T.SECOND_HAND, 0));
-      else {
-        tip.copy(base).addScaledVector(u, this._along(-0.75 * T.SECOND_HAND, 1));
-        const on = this._freeOn[i] ? k.hang > 0.35 : k.hang > 0.65; // hysteresis
-        if (on !== this._freeOn[i]) { this._freeOn[i] = on; this._snapBones(this._armBones[i], this._Fqi); }
-        if (!on) {
-          onRope = false; // rope off to the side: the free arm reaches out for balance
-          this._L(this._c, s * 0.32, -0.22, 0.24).add(sh);
-          this._L(pole, s * 0.5, -0.5, -0.5);
-          this._armRelaxed(pose, sd, this._c, pole, 0.1);
-          res.grip[i] = 0.3;
-        }
+      const d = this._pf.subVectors(hand, ho);
+      const along = d.dot(u);
+      d.addScaledVector(u, -along);
+      const dist = d.length();
+      const on = this._freeOn[i] ? dist < T.FREE_OFF : dist < T.FREE_ON; // hysteresis
+      if (on !== this._freeOn[i]) { this._freeOn[i] = on; this._snapBones(this._armBones[i], this._Fqi); }
+      if (!on) {
+        // rope off to the side: the free arm reaches out for balance (wrist on the physics hand)
+        this._armRelaxed(pose, sd, hand, pole, 0.1);
+        res.grip[i] = 0.3;
+        return;
       }
+      // grip on the rope line at the physics hand's height along it
+      tip.copy(ho).addScaledVector(u, along + this._along(T.GRIP_ALONG, 1));
     }
-    if (!onRope) return;
     // fist around the rope, thumb side up: knuckles toward the rope's far side and forward,
     // the rope running through the fist (index → pinky roughly along the rope)
     const dir = this._a.copy(side).multiplyScalar(-s * 0.75).addScaledVector(fwd, 0.35).addScaledVector(u, 0.3).normalize();

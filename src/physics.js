@@ -1,8 +1,12 @@
 // Strict-physics body for rope swinging.
 //
-// The body is 6 point masses:
+// The body is 7 point masses:
 //   S  shoulders (head + upper torso)
-//   A  hands (arm mass; ropes are tied here, the shoulder muscle holds the arm)
+//   AL, AR  left / right hand (each carries its arm's mass). Each hangs from its own
+//      shoulder joint, a virtual point fixed to the torso either side of S, by a
+//      rigid arm; rope 0 is tied to the left hand, rope 1 to the right. A rope
+//      pulling one hand pulls the torso at that shoulder, so off-centre pulls
+//      twist and roll it for real (two ropes spread the arms into a T / Y).
 //   C  chest-front  \  C and B give the torso real roll/yaw inertia so the
 //   B  back         /  torso is a proper 3D rigid body (S, C, B, H)
 //   H  hips (pelvis + upper-leg mass)
@@ -50,8 +54,10 @@
 
 import * as THREE from 'three';
 
-export const S = 0, C = 1, B = 2, H = 3, F = 4, A = 5;
-export const N = 6;
+export const S = 0, C = 1, B = 2, H = 3, F = 4, AL = 5, AR = 6;
+export const N = 7;
+export const HANDS = [AL, AR];
+const isHand = (i) => i === AL || i === AR;
 const TORSO = [S, C, B, H];
 const UP = new THREE.Vector3(0, 1, 0);
 const DEG = Math.PI / 180;
@@ -61,13 +67,15 @@ const smoothstep = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b
 
 export const DEFAULTS = {
   // body masses (kg) — total 75
-  mShoulders: 24, mChest: 5, mBack: 5, mHips: 27, mFeet: 8, mHands: 6,
+  mShoulders: 24, mChest: 5, mBack: 5, mHips: 27, mFeet: 8, mHands: 6, // mHands: both arms (half each)
   // geometry (m)
-  torsoLen: 0.55, legLen: 0.9, chestDepth: 0.28, armLen: 0.62,
+  torsoLen: 0.55, legLen: 0.9, chestDepth: 0.28, armLen: 0.62, // armLen: per arm, shoulder → hand
+  shoulderHalfWidth: 0.19, // m, each shoulder joint's offset from the shoulder point S
 
-  // shoulder muscle (internal torque between the arms and the torso, both arms together).
-  // Holding a rope it keeps the arms overhead, so the torso lines up with the rope
-  // instead of pivoting freely about the hands.
+  // shoulder muscles (internal torque between each arm and the torso). Values are
+  // for both arms together; each arm gets half. Holding a rope an arm goes along it
+  // (the rope sets its direction) within what a shoulder can reach; free arms hang,
+  // or go up and forward in the air ready to shoot.
   shoulderStiffness: 700,  // N·m / rad
   shoulderDamping: 70,     // N·m·s / rad
   shoulderMaxTorque: 220,  // N·m (two arms, ~110 each)
@@ -85,9 +93,6 @@ export const DEFAULTS = {
   ropeRange: 90,         // m, max shot distance from hands
   ropeSpeed: 120,        // m/s the web flies at before it grabs (0 = instant)
   ropeCompliance: 1e-5,  // m/N (XPBD), 0 = inextensible
-  ropeHandSpread: 0.12,  // m, each hand's offset from the hand point (left rope in the left hand):
-                         // with two ropes their pulls at separate hands twist the torso to face
-                         // between them, so the webs don't end up crossed (0 = off)
   climbPower: 4000,      // W per rope: each held rope is reeled with its own power budget (superhuman; ~600 is an athlete)
   climbMaxSpeed: 8,      // m/s with one rope; both ropes held → each hand on its own rope, twice as fast
   climbBoost: 4,         // R1 multiplies arm power and climb speed cap (so both ropes + R1 = 8×)
@@ -161,15 +166,15 @@ export class Body {
     this.xr = mk(); // positions at the previous fixed step (render interpolation)
     this.m = new Float64Array(N);
     this.w = new Float64Array(N);
-    this.radius = [0.22, 0.12, 0.12, 0.17, 0.1, 0.08];
-    // share of the body's frontal area (drag) per part: S C B H F A. Placed so the
+    this.radius = [0.22, 0.12, 0.12, 0.17, 0.1, 0.08, 0.08];
+    // share of the body's frontal area (drag) per part: S C B H F AL AR. Placed so the
     // centre of pressure of the upright body sits at its centre of mass (as on a
     // real person), else plain forward flight tips the body over.
-    this.dragShare = [0.32, 0.09, 0.09, 0.26, 0.12, 0.12];
+    this.dragShare = [0.32, 0.09, 0.09, 0.26, 0.12, 0.06, 0.06];
     this.cons = [];
     this.contacts = Array.from({ length: N }, () => ({ active: false, n: V(), depth: 0 }));
     this.ropes = [null, null];
-    this._ropeTau = V(); this._ropeO = V(); this._ropeU = V(); this._ropeTmp = V(); this._ropeAx = V();
+    this.oneRopeGrip = false; // one rope overhead: the free hand holds it too, just below
     this.groundContact = false;
     this.coyote = 0;
     this.jumpRequest = false;
@@ -210,13 +215,16 @@ export class Body {
     this._bc = V(); this._bv = V(); this._bw = V(); this._bI = new THREE.Matrix3();
     this._cv = V(); this._cn = V(); this._cf = V(); this._cr = V(); this._cl = V(); this._cF = V();
     this._av = V(); this._au = V(); this._an = V(); this._al = V(); this._ar = V(); this._ah = V(); this._ad = V(); this._ae = V();
+    this._sd = V(); this._sf = V(); this._sr = V(); this._sp = V(); this._sn = V(); this._sc = V(); this._sa = V(); this._sI = new THREE.Matrix3();
+    this._gq = V(); this._gd = V();
+    this._tf = V(); this._tr = V(); this._ta = V(); this._mP = V(); this._mv = V();
 
     this.reset(new THREE.Vector3(), 0);
   }
 
   updateMasses() {
     const p = this.p;
-    const m = [p.mShoulders, p.mChest, p.mBack, p.mHips, p.mFeet, p.mHands];
+    const m = [p.mShoulders, p.mChest, p.mBack, p.mHips, p.mFeet, p.mHands / 2, p.mHands / 2];
     this.totalMass = 0;
     for (let i = 0; i < N; i++) {
       this.m[i] = Math.max(0.1, m[i]);
@@ -235,19 +243,26 @@ export class Body {
     const mid = this._tmp.addVectors(x[S], x[H]).multiplyScalar(0.5);
     x[C].copy(mid).addScaledVector(fwd, p.chestDepth);
     x[B].copy(mid).addScaledVector(fwd, -p.chestDepth);
-    x[A].copy(x[S]).addScaledVector(fwd, 0.1); x[A].y -= Math.sqrt(p.armLen * p.armLen - 0.01); // arms hanging
+    for (let k = 0; k < 2; k++) { // arms hanging, each from its own shoulder
+      const a = x[HANDS[k]];
+      this.shoulder(k, a).addScaledVector(fwd, 0.1);
+      a.y -= Math.sqrt(Math.max(0, p.armLen * p.armLen - 0.01));
+    }
     for (let i = 0; i < N; i++) {
       this.v[i].set(0, 0, 0);
       this.prev[i].copy(x[i]);
       this.xr[i].copy(x[i]);
     }
-    const pairs = [[S, H], [S, C], [S, B], [H, C], [H, B], [C, B], [H, F], [S, A]];
+    const pairs = [[S, H], [S, C], [S, B], [H, C], [H, B], [C, B], [H, F]];
     this.cons = pairs.map(([a, b]) => [a, b, x[a].distanceTo(x[b])]);
     this.legCon = this.cons[6]; // hip–feet: shortens when the knees bend (curl)
     this.legRest = this.legCon[2];
-    this.armCon = this.cons[7]; // shoulder–hands: shortens when the elbows bend (curl)
-    this.armRest = this.armCon[2];
-    this.gripCon = [A, F, 0]; // curled: hands holding the shins
+    // arms: [hand, shoulder index, length], shoulder joint (on the torso) → hand;
+    // they shorten when the elbows bend (curl)
+    this.armRest = p.armLen;
+    this.armCons = [[AL, 0, p.armLen], [AR, 1, p.armLen]];
+    this.gripCons = [[AL, F, 0], [AR, F, 0]]; // curled: hands holding the shins
+    this.oneRopeGrip = false;
     this.ropes = [null, null];
     this.muscleWork = 0;
     this.jumpRequest = false;
@@ -264,7 +279,7 @@ export class Body {
   attachRope(hand, anchor) {
     this.wing = false; // firing a rope stows the wingsuit
     this.chute = false; // … and cuts the canopy away
-    const len = this.x[A].distanceTo(anchor);
+    const len = this.x[HANDS[hand]].distanceTo(anchor);
     this.ropes[hand] = {
       anchor: anchor.clone(),
       length: Math.max(this.p.minRopeLen, len), // total length, anchor → wraps → hands
@@ -278,15 +293,36 @@ export class Body {
   // Point the free part of the rope swings around (last wrap, or the anchor).
   static pivot(r) { return r.wraps.length ? r.wraps[r.wraps.length - 1].p : r.anchor; }
 
+  // Torso frame from the current positions: down (S→H), fwd (back→chest, ⊥ down),
+  // right = up × fwd (which points to the body's LEFT: the left shoulder is at +right).
+  _frame(down, fwd, right) {
+    const x = this.x;
+    down.subVectors(x[H], x[S]).normalize();
+    fwd.subVectors(x[C], x[B]);
+    fwd.addScaledVector(down, -fwd.dot(down)).normalize();
+    right.crossVectors(fwd, down);
+  }
+
+  // World position of shoulder joint i (0 = left, 1 = right): a point fixed to the torso.
+  shoulder(i, out) {
+    const d = this._sd, f = this._sf, r = this._sr;
+    this._frame(d, f, r);
+    const hw = this.p.shoulderHalfWidth ?? 0.19;
+    return out.copy(this.x[S]).addScaledVector(r, i === 0 ? hw : -hw).addScaledVector(d, 0.04);
+  }
+
+  // Midpoint of the two hands.
+  handMid(out) { return out.addVectors(this.x[AL], this.x[AR]).multiplyScalar(0.5); }
+
   // Rope wrapping. The free segment pivot→hands sweeps through space; when it
   // starts to pass through a box, the first contact is an edge of that box, so
   // the rope bends there and the edge becomes the new pivot. A wrap is undone
   // when the rope straightens back past that edge. Total length is unchanged,
   // so this is a frictionless edge: no energy added or removed.
-  _updateWraps(r) {
+  _updateWraps(r, hand) {
     const world = this.world;
     if (!this.p.ropeWraps || !world.segmentBox) return;
-    const S0 = this.prev[A], S1 = this.x[A];
+    const S0 = this.prev[hand], S1 = this.x[hand];
     const cr = this._wc, tmp = this._wt;
     for (let iter = 0; iter < 4; iter++) {
       // --- unwrap?
@@ -408,7 +444,7 @@ export class Body {
     const mv = this.ctrl.move;
     let lying = false;
     if (!this.curl && !this.groundContact && !this.anyRope && v[H].lengthSq() < 2.25) {
-      for (let i = 0; i < N; i++) if (i !== F && i !== A && this.contacts[i].active) { lying = true; break; }
+      for (let i = 0; i < N; i++) if (i !== F && !isHand(i) && this.contacts[i].active) { lying = true; break; }
     }
     if (this.curl) { // crash: knees to the chest
       const th = 130 * DEG;
@@ -440,8 +476,8 @@ export class Body {
       }
     }
     this._hipMotor(target, h);
-    this._shoulderMotor(down, fwd, stand, h);
-    this._ropeHands(right);
+    this._shoulderMotor(down, fwd, right, stand, h);
+    this._ropeGrip();
     this._legSpring(h, stand);
 
     if (stand > 0) this._groundBalance(down, fwd, stand, Math.max(smoothstep(0, 0.15, this.catchT), this.rollT > 0 ? 1 : 0));
@@ -473,7 +509,7 @@ export class Body {
       x[i].addScaledVector(v[i], h);
     }
 
-    for (const r of this.ropes) if (r) this._updateWraps(r);
+    for (let k = 0; k < 2; k++) if (this.ropes[k]) this._updateWraps(this.ropes[k], HANDS[k]);
     this._ropeControl(h);
 
     // ---- constraints
@@ -496,8 +532,8 @@ export class Body {
     // straighten after (~0.2 s). The grip pulls the hands onto the shins.
     const ease = (c, want) => { c[2] += Math.max(-2.5 * h, Math.min(2.5 * h, want - c[2])); };
     ease(this.legCon, this.curl ? this.legRest * 0.5 : this.legRest);
-    ease(this.armCon, this.curl ? 0.35 : this.armRest);
-    if (this.curl) ease(this.gripCon, 0.15);
+    for (const c of this.armCons) ease(c, this.curl ? 0.35 : this.armRest);
+    if (this.curl) for (const c of this.gripCons) ease(c, 0.15);
 
     // rope tension (filtered) for HUD + climb power limit
     const a = Math.min(1, h / 0.02);
@@ -519,6 +555,7 @@ export class Body {
       M += m[i];
     }
     com.divideScalar(M); vcom.divideScalar(M);
+    this._MT = M;
     let Ixx = 0, Iyy = 0, Izz = 0, Ixy = 0, Ixz = 0, Iyz = 0;
     const L = this._omegaT.set(0, 0, 0);
     const r = this._r, dv = this._tmp2;
@@ -576,43 +613,98 @@ export class Body {
     this._applyTorsoTorque(tau.negate());
   }
 
-  // Internal shoulder torque: +tau on the arms (S→A), -tau on the torso.
-  // Holding a rope the arms go overhead; in the air with no rope they stay up
-  // and forward, ready to shoot (a small move from overhead, so letting go
-  // doesn't whip the torso round); standing, they hang.
-  _shoulderMotor(down, fwd, stand, h) {
+  // A force F applied at the world point `at` of the torso rigid body:
+  // f_i = m_i (F / M + alpha × r_i), alpha = I⁻¹ ((at − com) × F). Same net force and
+  // moment as F at `at`.
+  _applyTorsoForce(F, at) {
+    const tq = this._ta.subVectors(at, this._com).cross(F);
+    const alpha = this._alpha.copy(tq).applyMatrix3(this._Iinv);
+    const r = this._r, fi = this._tmp2, M = this._MT;
+    for (const i of TORSO) {
+      r.subVectors(this.x[i], this._com);
+      fi.crossVectors(alpha, r).multiplyScalar(this.m[i]).addScaledVector(F, this.m[i] / M);
+      this.f[i].add(fi);
+    }
+  }
+
+  // Internal shoulder torques, one per arm (shoulder joint → hand): +tau on the arm,
+  // -tau on the torso. Each arm has half of the stiffness / damping / max torque.
+  // An arm holding a rope goes along the rope (the rope sets its direction; the
+  // muscle only keeps it inside what a shoulder can reach: overhead, out to the side
+  // to a T, a little behind, not far across the chest). With one rope overhead the
+  // free hand holds it too (just below); with one rope off to the side, the free arm
+  // goes out the other way for balance. No rope: arms by the sides, blending to up
+  // and forward once airborne (ready to shoot), back along the suit when flying,
+  // hugging the knees when curled.
+  _shoulderMotor(down, fwd, right, stand, h) {
     const p = this.p, x = this.x, v = this.v;
     const tgt = this._armTgt;
-    if (this.anyRope) tgt.copy(down).negate();
-    else if (this.curl) tgt.copy(down).multiplyScalar(0.35).addScaledVector(fwd, 0.94); // hugging the knees
-    else if (this.wing) tgt.copy(down).multiplyScalar(0.94).addScaledVector(fwd, -0.34); // arms back along the suit
-    else {
-      // hanging by the sides, blending to "up and forward" once properly airborne
-      // (not for the odd frame the feet leave the ground while running)
-      const air = stand > 0.5 ? 0 : smoothstep(0.1, 0.4, this.airTime);
-      tgt.copy(down).multiplyScalar(0.985 - 1.785 * air).addScaledVector(fwd, 0.17 + 0.43 * air);
+    const ks = p.shoulderStiffness / 2, kd = p.shoulderDamping / 2, tmax = p.shoulderMaxTorque / 2;
+    // one rope: does the free hand hold it too? (rope within ~70° of the body's up, with hysteresis)
+    const r0 = this.ropes[0], r1 = this.ropes[1];
+    if (!!r0 !== !!r1) {
+      const k = r0 ? 0 : 1, u = this._tf.subVectors(Body.pivot(this.ropes[k]), x[HANDS[k]]);
+      const c = -u.dot(down) / Math.max(1e-9, u.length());
+      this.oneRopeGrip = c > Math.cos((this.oneRopeGrip ? 75 : 65) * DEG);
+    } else this.oneRopeGrip = false;
+    const air = stand > 0.5 ? 0 : smoothstep(0.1, 0.4, this.airTime);
+    for (let k = 0; k < 2; k++) {
+      const a = HANDS[k], sd = k === 0 ? 1 : -1; // sd·right = this arm's side
+      const P = this.shoulder(k, this._mP);
+      const other = this.ropes[1 - k];
+      let roped = false;
+      if (this.ropes[k]) { tgt.subVectors(Body.pivot(this.ropes[k]), P); roped = true; } // along the rope
+      else if (other && this.oneRopeGrip) { // toward where it holds the rope, just below the other hand
+        const hd = x[HANDS[1 - k]], u = this._tf.subVectors(Body.pivot(other), hd);
+        tgt.copy(hd).addScaledVector(u, -0.11 / Math.max(1e-9, u.length())).sub(P);
+        roped = true;
+      } else if (other) tgt.copy(right).multiplyScalar(sd * 0.94).addScaledVector(down, 0.34); // out to the side, balancing
+      else if (this.curl) tgt.copy(down).multiplyScalar(0.35).addScaledVector(fwd, 0.94); // hugging the knees
+      else if (this.wing) tgt.copy(down).multiplyScalar(0.94).addScaledVector(fwd, -0.34).addScaledVector(right, sd * 0.2); // back along the suit
+      else tgt.copy(down).multiplyScalar(0.985 - 1.785 * air).addScaledVector(fwd, 0.17 + 0.43 * air).addScaledVector(right, sd * (0.12 + 0.05 * air));
+      if (tgt.lengthSq() < 1e-12) tgt.copy(down).negate();
+      tgt.normalize();
+      if (roped) { // the shoulder's reach: ≤ 35° behind the torso plane, and inward ≤ 45°
+        // (the hand ≤ ~30° past the body's midline; reaching it takes ~18°)
+        this._clampDir(tgt, fwd, -Math.sin(35 * DEG));
+        this._clampDir(tgt, this._tr.copy(right).multiplyScalar(sd), -Math.sin(45 * DEG));
+      }
+      const l = this._l.subVectors(x[a], P);
+      const ll = l.lengthSq();
+      if (ll < 1e-9) continue;
+      const ld = this._ld.copy(l).divideScalar(Math.sqrt(ll));
+      const ax = this._ax.crossVectors(ld, tgt);
+      const sinA = ax.length(), cosA = ld.dot(tgt);
+      if (sinA > 1e-9) ax.multiplyScalar(Math.atan2(sinA, cosA) / sinA);
+      else if (cosA < 0) ax.crossVectors(ld, fwd).normalize().multiplyScalar(Math.PI); // exactly opposite: pick a side
+      else ax.set(0, 0, 0);
+      // arm angular velocity relative to the torso (the shoulder moves with the torso)
+      const vP = this._mv.subVectors(P, this._com);
+      vP.crossVectors(this._omegaT, vP).add(this._vcom);
+      const wl = this._wl.crossVectors(l, this._tmp.subVectors(v[a], vP)).divideScalar(ll);
+      wl.sub(this._omegaT);
+      const tau = this._tau.copy(ax).multiplyScalar(ks).addScaledVector(wl, -kd);
+      tau.addScaledVector(ld, -tau.dot(ld));
+      const tm = tau.length();
+      if (tm > tmax) tau.multiplyScalar(tmax / tm);
+      const pw = tau.dot(wl);
+      if (pw > 0) this.muscleWork += pw * h;
+      // couple on the arm: fA at the hand, −fA at the shoulder (on the torso); −tau on the torso
+      const fA = this._tmp.crossVectors(tau, l).divideScalar(ll);
+      this.f[a].add(fA);
+      this._applyTorsoForce(fA.negate(), P);
+      this._applyTorsoTorque(tau.negate());
     }
-    tgt.normalize();
-    const l = this._l.subVectors(x[A], x[S]);
-    const ll = l.lengthSq();
-    const ld = this._ld.copy(l).divideScalar(Math.sqrt(ll));
-    const ax = this._ax.crossVectors(ld, tgt);
-    const sinA = ax.length(), cosA = ld.dot(tgt);
-    if (sinA > 1e-9) ax.multiplyScalar(Math.atan2(sinA, cosA) / sinA);
-    else if (cosA < 0) ax.crossVectors(ld, fwd).normalize().multiplyScalar(Math.PI); // exactly opposite: pick a side
-    else ax.set(0, 0, 0);
-    const wl = this._wl.crossVectors(l, this._tmp.subVectors(v[A], v[S])).divideScalar(ll);
-    wl.sub(this._omegaT);
-    const tau = this._tau.copy(ax).multiplyScalar(p.shoulderStiffness).addScaledVector(wl, -p.shoulderDamping);
-    tau.addScaledVector(ld, -tau.dot(ld));
-    const tm = tau.length();
-    if (tm > p.shoulderMaxTorque) tau.multiplyScalar(p.shoulderMaxTorque / tm);
-    const pw = tau.dot(wl);
-    if (pw > 0) this.muscleWork += pw * h;
-    const fA = this._tmp.crossVectors(tau, l).divideScalar(ll);
-    this.f[A].add(fA);
-    this.f[S].sub(fA);
-    this._applyTorsoTorque(tau.negate());
+  }
+
+  // Keep unit vector t at least `min` along unit axis n (t·n ≥ min), keeping its direction around n.
+  _clampDir(t, n, min) {
+    const c = t.dot(n);
+    if (c >= min) return t;
+    t.addScaledVector(n, -c);
+    const l = t.length();
+    if (l < 1e-9) return t.copy(n).multiplyScalar(min >= 0 ? 1 : -1);
+    return t.multiplyScalar(Math.sqrt(Math.max(0, 1 - min * min)) / l).addScaledVector(n, min);
   }
 
   // Standing balance. Only runs while the feet are on a surface: this is the
@@ -697,53 +789,6 @@ export class Body {
   // Climb (shorten) is limited by arm power; paying out is free (dissipative).
   // Each rope is reeled by its own power budget (rate <= P / that rope's tension),
   // so with both ropes held the load splits and you climb about twice as fast.
-  // Both ropes are tied to the one hand point A, but each is held in its own hand
-  // (rope 0 = left, at +right — right = up × fwd is the body's left — rope 1 = right).
-  // Moving each rope's pull from A out to its hand adds the moment o × F about the
-  // torso: same net force, plus the twist that turns you to face between two ropes.
-  _ropeHands(right) {
-    const r0 = this.ropes[0], r1 = this.ropes[1], g = this.p.ropeHandSpread;
-    if (!r0 || !r1 || !(g > 0)) return;
-    const tau = this._ropeTau.set(0, 0, 0), o = this._ropeO, u = this._ropeU, ax = this._ropeAx.set(0, 0, 0);
-    for (let k = 0; k < 2; k++) {
-      const r = this.ropes[k];
-      u.subVectors(Body.pivot(r), this.x[A]);
-      const len = u.length();
-      if (len < 1e-6 || r.tension <= 0) continue;
-      u.multiplyScalar(r.tension / len);                 // the rope's pull on the hand
-      o.copy(right).multiplyScalar(k === 0 ? g : -g);    // that hand, from A
-      tau.add(this._ropeTmp.crossVectors(o, u));
-      ax.add(u);
-    }
-    // the arms and grip damp that twist (else the torso just rocks about the ropes):
-    // a damper about the ropes' pull axis, near critical for the twist's stiffness
-    const T = ax.length();
-    if (T > 1) {
-      ax.divideScalar(T);
-      const w = this._omegaT.dot(ax);                       // twist rate about the ropes
-      const I = 1 / Math.max(1e-6, this._ropeTmp.copy(ax).applyMatrix3(this._Iinv).dot(ax));
-      const K = T * g;                                       // twist stiffness (N·m/rad), roughly
-      tau.addScaledVector(ax, -2 * Math.sqrt(K * I) * w);
-      // The hands' pulls alone twist like sin(angle): nothing near 180°, which is exactly
-      // the crossed-arms hang (left rope to the right). Crossed arms strain to unwind:
-      // top the twist up so it grows with the angle itself (K·angle instead of K·sin).
-      const t = this._ropeTmp.set(0, 0, 0);
-      for (let k = 0; k < 2; k++) {
-        const r = this.ropes[k];
-        u.subVectors(Body.pivot(r), this.x[A]);
-        if (u.lengthSq() > 1e-12) t.addScaledVector(u.normalize(), k === 0 ? 1 : -1); // where the left hand wants to be
-      }
-      t.addScaledVector(ax, -t.dot(ax));
-      o.copy(right).addScaledVector(ax, -right.dot(ax));
-      if (t.lengthSq() > 1e-4 && o.lengthSq() > 1e-4) {
-        t.normalize(); o.normalize();
-        const phi = Math.atan2(u.crossVectors(o, t).dot(ax), o.dot(t)); // left side → left rope
-        tau.addScaledVector(ax, K * (phi - Math.sin(phi)));
-      }
-    }
-    this._applyTorsoTorque(tau);
-  }
-
   _ropeControl(h) {
     const p = this.p;
     let count = 0;
@@ -784,8 +829,8 @@ export class Body {
       x[a].addScaledVector(d, corr * w[a]);
       x[b].addScaledVector(d, -corr * w[b]);
     }
-    if (this.curl) { // hands on the shins (one-sided: can't push them apart)
-      const [a, b, rest] = this.gripCon;
+    this._solveArms();
+    if (this.curl) for (const [a, b, rest] of this.gripCons) { // hands on the shins (one-sided: can't push them apart)
       d.subVectors(x[b], x[a]);
       const len = d.length();
       if (len > rest && len > 1e-9) {
@@ -796,19 +841,87 @@ export class Body {
     }
   }
 
-  // One-sided (rope) XPBD constraint between hands and a static anchor.
+  // One rope overhead: the free hand holds it too, 0.11 m below the holding hand,
+  // so both arms share the load. A stiff one-sided grip (≤ 0.05 m off that point):
+  // equal and opposite forces on the two hands (the rope is between them), a
+  // damper chasing a capped closing speed, so grabbing on is a reach, not a snap.
+  _ropeGrip() {
+    if (!this.oneRopeGrip) return;
+    const x = this.x, v = this.v;
+    const k = this.ropes[0] ? 0 : 1, hd = HANDS[k], fr = HANDS[1 - k];
+    const q = this._gq.subVectors(Body.pivot(this.ropes[k]), x[hd]);
+    const ql = q.length();
+    if (ql < 1e-9) return;
+    q.multiplyScalar(-0.11 / ql).add(x[hd]); // the point on the rope below the hand
+    const n = this._gd.subVectors(x[fr], q);
+    const len = n.length(), C = len - 0.05;
+    if (C <= 0) return;
+    n.divideScalar(len);
+    const c = 300, vrel = this._tmp.subVectors(v[fr], v[hd]).dot(n); // N·s/m; > 0 separating
+    const vwant = -Math.min(3, 60 * C);                               // ≈ 18 kN/m near the hold
+    const F = Math.max(-900, Math.min(0, c * (vwant - vrel)));        // pulls only, ≤ 900 N
+    this.f[fr].addScaledVector(n, F);
+    this.f[hd].addScaledVector(n, -F);
+  }
+
+  // Arms: rigid distance from each shoulder joint (a point fixed to the torso) to
+  // its hand. The torso side is solved as a rigid body at the shoulder: generalized
+  // inverse mass 1/M + (r×n)·I⁻¹(r×n), correction = translation + small rotation of
+  // S, C, B, H. So a pull on one hand rolls / twists the torso about its COM.
+  _solveArms() {
+    const x = this.x, w = this.w, m = this.m;
+    // torso COM + inverse inertia from the current positions
+    const com = this._sc.set(0, 0, 0);
+    let M = 0;
+    for (const i of TORSO) { com.addScaledVector(x[i], m[i]); M += m[i]; }
+    com.divideScalar(M);
+    let Ixx = 0, Iyy = 0, Izz = 0, Ixy = 0, Ixz = 0, Iyz = 0;
+    const r = this._r;
+    for (const i of TORSO) {
+      r.subVectors(x[i], com);
+      const mi = m[i], rr = r.lengthSq();
+      Ixx += mi * (rr - r.x * r.x); Iyy += mi * (rr - r.y * r.y); Izz += mi * (rr - r.z * r.z);
+      Ixy -= mi * r.x * r.y; Ixz -= mi * r.x * r.z; Iyz -= mi * r.y * r.z;
+    }
+    const Ii = this._sI.set(Ixx, Ixy, Ixz, Ixy, Iyy, Iyz, Ixz, Iyz, Izz).invert();
+    const P = this._sp, n = this._sn, rn = this._sa, dth = this._tmp2;
+    for (const con of this.armCons) {
+      const [a, k, rest] = con;
+      this.shoulder(k, P);
+      n.subVectors(x[a], P);
+      const len = n.length();
+      if (len < 1e-9) continue;
+      n.divideScalar(len);
+      r.subVectors(P, com);
+      rn.crossVectors(r, n);
+      const wt = 1 / M + this._tmp.copy(rn).applyMatrix3(Ii).dot(rn);
+      const lam = (len - rest) / (w[a] + wt); // hand moves −n·lam·w, torso point +n·lam·wt
+      x[a].addScaledVector(n, -lam * w[a]);
+      dth.copy(rn).applyMatrix3(Ii).multiplyScalar(lam); // small rotation
+      for (const i of TORSO) {
+        const xi = x[i];
+        this._tmp.subVectors(xi, com);
+        xi.addScaledVector(n, lam / M).add(this._tmp.crossVectors(dth, this._tmp));
+      }
+      com.addScaledVector(n, lam / M);
+    }
+  }
+
+  // One-sided (rope) XPBD constraint between each rope's hand and its static pivot.
   _solveRopes(h) {
-    const x = this.x, ws = this.w[A], d = this._tmp;
+    const x = this.x, d = this._tmp;
     const alphaT = this.p.ropeCompliance / (h * h);
-    for (const r of this.ropes) {
+    for (let k = 0; k < 2; k++) {
+      const r = this.ropes[k];
       if (!r) continue;
-      d.subVectors(x[A], Body.pivot(r));
+      const a = HANDS[k], ws = this.w[a];
+      d.subVectors(x[a], Body.pivot(r));
       const len = d.length();
       const Cc = len - (r.length - r.fixed);
       if (Cc <= 0 || len < 1e-9) continue;
       const dl = (-Cc - alphaT * r.lambda) / (ws + alphaT);
       r.lambda += dl;
-      x[A].addScaledVector(d, (dl * ws) / len);
+      x[a].addScaledVector(d, (dl * ws) / len);
     }
   }
 
@@ -849,9 +962,9 @@ export class Body {
         // impact speed: how fast this part was moving into the surface
         const vin = -this.v[i].dot(c.n);
         if (i === F) this.hitFeet = Math.max(this.hitFeet, vin);
-        else if (i !== A) this.hitBody = Math.max(this.hitBody, vin);
-        if (i !== A) this.wing = false; // touching anything with the body stows the suit
-        if (i !== A && c.n.y > 0.6) { // on a floor/roof: how fast is it sliding?
+        else if (!isHand(i)) this.hitBody = Math.max(this.hitBody, vin);
+        if (!isHand(i)) this.wing = false; // touching anything with the body stows the suit
+        if (!isHand(i) && c.n.y > 0.6) { // on a floor/roof: how fast is it sliding?
           const vt = Math.sqrt(Math.max(0, this.v[i].lengthSq() - vin * vin));
           if (i === F) this.slideFeet = Math.max(this.slideFeet, vt);
           else this.slideBody = Math.max(this.slideBody, vt);
@@ -922,7 +1035,7 @@ export class Body {
       if (sev >= 0) {
         this.crash = Math.max(this.crash, sev);
         this.curl = true; this.curlT = 0; this.curlAir = 0; this.ballTouch = true;
-        this.gripCon[2] = this.x[A].distanceTo(this.x[F]); // grab from where the hands are
+        for (const g of this.gripCons) g[2] = this.x[g[0]].distanceTo(this.x[F]); // grab from where the hands are
         this.wing = false; this.chute = false;
       }
       return;

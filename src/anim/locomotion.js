@@ -24,8 +24,8 @@
 // re-poses. A teleport (hip jumps > 2 m, or feet far out of reach) re-plants the feet.
 import * as THREE from 'three';
 import { SEGMENTS, frameFromUpFwd } from './rig.js';
+import { S, C, B, H, F, N as NP } from '../physics.js'; // NP: particle count (N is the bone-name helper below)
 
-const S = 0, C = 1, B = 2, H = 3, F = 4, A = 5;
 const TAU = Math.PI * 2;
 const Yax = new THREE.Vector3(0, 1, 0);
 
@@ -247,7 +247,7 @@ export class Locomotion {
   _state(x, body, dt) {
     // body velocity (mass-weighted), smoothed
     let vx = 0, vz = 0, m = 0;
-    for (let i = 0; i < 6; i++) { const mi = body.m ? body.m[i] : 1; vx += body.v[i].x * mi; vz += body.v[i].z * mi; m += mi; }
+    for (let i = 0; i < NP; i++) { const mi = body.m ? body.m[i] : 1; vx += body.v[i].x * mi; vz += body.v[i].z * mi; m += mi; }
     vx /= m; vz /= m;
     if (!Number.isFinite(vx) || !Number.isFinite(vz)) { vx = 0; vz = 0; }
     if (dt > 0) {

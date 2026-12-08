@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { GUI } from 'three/addons/libs/lil-gui.module.min.js';
 import { World } from './world.js';
-import { Body, DEFAULTS, A, N } from './physics.js';
+import { Body, DEFAULTS, HANDS, N } from './physics.js';
 import { Input } from './input.js';
 import { CharacterView } from './anim/view.js';
 import { STAGES } from './stages.js';
@@ -153,6 +153,7 @@ const respawnSoon = () => { saveParams(); respawn(); };
   f.add(params, 'legLen', 0.5, 1.3, 0.01).name('leg len (respawns)').onFinishChange(respawnSoon);
   f.add(params, 'chestDepth', 0.05, 0.5, 0.01).name('roll inertia (respawns)').onFinishChange(respawnSoon);
   f.add(params, 'armLen', 0.3, 1, 0.01).name('arm len (respawns)').onFinishChange(respawnSoon);
+  f.add(params, 'shoulderHalfWidth', 0.1, 0.35, 0.01).name('shoulder half-width (respawns)').onFinishChange(respawnSoon);
   f.close();
 }
 {
@@ -181,7 +182,6 @@ const respawnSoon = () => { saveParams(); respawn(); };
   f.add(params, 'climbBoost', 1, 8, 0.5).name('R1 climb boost ×');
   f.add(params, 'descendSpeed', 0, 20, 0.1).name('slide m/s');
   f.add(params, 'ropeCompliance', 0, 0.0005, 0.000001).name('stretch m/N');
-  f.add(params, 'ropeHandSpread', 0, 0.3, 0.01).name('two-rope hand spread m');
   f.add(params, 'ropeWraps').name('wrap around buildings');
   f.add(params, 'freeAimCone', 5, 80, 1).name('L1 free-aim cone °');
   f.add(params, 'freeAimSpread', 0, 40, 1).name('L1 cone spread °');
@@ -503,6 +503,7 @@ let acc = 0, last = performance.now();
 const rp = Array.from({ length: N }, () => new THREE.Vector3());
 const st = {};
 const tmpA = new THREE.Vector3(), tmpB = new THREE.Vector3(), tmpDir = new THREE.Vector3();
+const handMid = new THREE.Vector3(); // midpoint of the two physics hands (aim distance)
 let fpsAvg = 60, peakSpeed = 0, peakTimer = 0, sprinting = false;
 
 function frame(now) {
@@ -587,10 +588,10 @@ function frame(now) {
     if (inp.ropePressed[h] && !body.chute) { // with the parachute out the triggers are its lines
       const aim = freeAim ? handAim[h] : aimC;
       if (!aim.valid) flash(aim.hit ? `out of range (${aim.dist.toFixed(0)} m)` : 'nothing to hit', '#ff8a6b');
-      else if (world.segmentBlocked(body.x[A], aim.hit.point)) flash('no line of sight from hand', '#ff8a6b'); // can't shoot through a wall
+      else if (world.segmentBlocked(body.x[HANDS[h]], aim.hit.point)) flash('no line of sight from hand', '#ff8a6b'); // can't shoot through a wall
       else if (params.ropeSpeed > 0) { // the web flies out; it grabs when it gets there
         const s = shots[h] || (shots[h] = { from: new THREE.Vector3(), target: new THREE.Vector3(), anchor: new THREE.Vector3(), wraps: [], flying: true });
-        s.from.copy(body.x[A]); s.target.copy(aim.hit.point); s.anchor.copy(s.from); s.travelled = 0; s.live = true;
+        s.from.copy(body.x[HANDS[h]]); s.target.copy(aim.hit.point); s.anchor.copy(s.from); s.travelled = 0; s.live = true;
         (s.normal || (s.normal = new THREE.Vector3())).copy(aim.hit.normal);
         if (body.ropes[h]) body.releaseRope(h);
       } else body.attachRope(h, aim.hit.point);
@@ -620,7 +621,7 @@ function frame(now) {
     const dist = s.from.distanceTo(s.target);
     if (s.travelled >= dist) {
       s.live = false;
-      if (world.segmentBlocked(body.x[A], s.target)) flash('web blocked', '#ff8a6b');
+      if (world.segmentBlocked(body.x[HANDS[h]], s.target)) flash('web blocked', '#ff8a6b');
       else body.attachRope(h, s.target);
     } else s.anchor.lerpVectors(s.from, s.target, s.travelled / dist);
   }
@@ -656,7 +657,7 @@ function frame(now) {
   aim.hit = hit;
   aim.valid = false;
   if (hit) {
-    aim.dist = body.x[A].distanceTo(hit.point);
+    aim.dist = body.handMid(handMid).distanceTo(hit.point);
     aim.valid = aim.dist <= params.ropeRange;
   }
   reticle.className = 'hud ' + (aim.valid ? 'ok' : hit ? 'far' : '');
@@ -689,7 +690,7 @@ function frame(now) {
     const d = freeAimDir(h, sm.x, sm.y, tmpA.clone());
     const hh = world.raycast(camera.position, d, 600, dist + 0.5, true);
     ha.hit = hh;
-    if (hh) { ha.dist = body.x[A].distanceTo(hh.point); ha.valid = ha.dist <= params.ropeRange; }
+    if (hh) { ha.dist = body.x[HANDS[h]].distanceTo(hh.point); ha.valid = ha.dist <= params.ropeRange; }
     const sp = toScreen(d);
     if (sp) { el.style.left = `${sp[0]}px`; el.style.top = `${sp[1]}px`; } else el.hidden = true;
     el.className = 'hud hret ' + (ha.valid ? 'ok' : hh ? 'far' : '');
